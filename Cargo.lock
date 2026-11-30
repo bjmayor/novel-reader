@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "novel-reader"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "encoding_rs",

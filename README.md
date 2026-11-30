@@ -17,13 +17,14 @@ Rust + egui/eframe 0.37 写的桌面应用，支持 macOS / Windows / Linux。
 - **去掉重复段落**：网上下载的 TXT 常把一章开头又贴一遍在章末，自动识别并去掉（忽略标点差异，作者自己重复的短句不受影响）
 - **修复断行**：自动检测按固定字数硬换行的文件并拼回完整段落（作者有意的短行不会被合并）
 - **繁简转换**：整本书转成简体或繁体（OpenCC 词库，“头发”→“頭髮”这类一对多也能转对）
+- **划线与笔记**：拖动鼠标选中文字，四种颜色划线、写笔记、复制；笔记面板按章节列出，点击跳回原文，可导出 Markdown。改繁简、净化设置后划线不会丢
 - **书架**：自动记住每本书读到哪里，换章立即保存；下次启动自动打开上次的书
 - 目录（可按章节号筛选）、全书搜索（结果高亮，点击跳转）
 - 字号 / 行距 / 段距 / 版面宽度 / 首行缩进；白纸、羊皮纸、护眼绿、夜间四种背景
 - 正文字体：黑体、宋体、楷体、仿宋（从系统里找），或指定字体文件
 - 快捷键：空格/PageDown 翻页（章末自动进入下一章）、←/→ 换章、⌘F 搜索、⌘O 打开、⌘+/- 字号、F11 全屏
 
-存档位置：macOS `~/Library/Application Support/novel-reader/library.json`，
+存档位置（笔记在同目录的 `notes/` 里）：macOS `~/Library/Application Support/novel-reader/library.json`，
 Windows `%APPDATA%\novel-reader\data\library.json`，Linux `~/.local/share/novel-reader/library.json`。
 
 ## 从源码运行

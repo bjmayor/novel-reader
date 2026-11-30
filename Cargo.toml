@@ -1,6 +1,6 @@
 [package]
 name = "novel-reader"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "本地 TXT 小说阅读器"
 license = "MIT"

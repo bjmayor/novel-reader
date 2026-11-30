@@ -113,6 +113,13 @@ impl Book {
         })
     }
 
+    #[cfg(test)]
+    pub fn from_str(raw: &str, opts: &LoadOptions) -> Book {
+        let raw = clean::convert(raw.to_string(), opts.convert);
+        let (text, chapters) = process(&raw, split_chapters(&raw), opts);
+        Book { path: PathBuf::from("/test.txt"), title: "测试".into(), text, encoding: Encoding::Utf8, chapters }
+    }
+
     /// 某一章的段落（处理后每段一行），返回字节区间。
     pub fn paragraphs(&self, chapter: usize) -> Vec<Range<usize>> {
         let Some(ch) = self.chapters.get(chapter) else {

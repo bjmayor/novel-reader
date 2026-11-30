@@ -5,6 +5,7 @@ mod app;
 mod book;
 mod clean;
 mod fonts;
+mod notes;
 mod state;
 
 use std::path::PathBuf;

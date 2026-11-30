@@ -2,16 +2,18 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{
-    self, Align, Button, Color32, FontFamily, FontId, Id, Key, Layout, Modifiers, RichText, TextFormat,
-    ViewportCommand, text::LayoutJob,
+    self, Align, Button, Color32, FontFamily, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect, RichText,
+    Sense, Stroke, TextFormat, Vec2, ViewportCommand, text::LayoutJob,
 };
 
 use crate::book::{Book, Encoding, Hit, LoadOptions, MAX_HITS};
 use crate::clean::ZhConvert;
 use crate::fonts::{self, FontOption, READER_FAMILY};
+use crate::notes::{self, Anchor, HlColor, TextPos};
 use crate::state::{self, Saved, Settings, Theme};
 
 const APP_TITLE: &str = "小说阅读器";
@@ -36,6 +38,31 @@ struct Loading {
     opts: LoadOptions,
     rx: Receiver<Result<Book, String>>,
 }
+
+/// 选区工具条 / 点击划线后的菜单（屏幕坐标）。
+#[derive(Clone, Copy)]
+enum Menu {
+    Selection(Pos2),
+    Highlight(u64, Pos2),
+}
+
+enum MenuAct {
+    Color(HlColor),
+    Note,
+    Copy,
+    Delete,
+}
+
+/// 正在编辑的笔记；id 为 None 表示从当前选区新建划线。
+struct NoteEdit {
+    id: Option<u64>,
+    quote: String,
+    text: String,
+    focus: bool,
+}
+
+/// 本帧排好版的段落：屏幕位置 + 排版结果。
+type Laid = Vec<(Rect, Arc<Galley>)>;
 
 enum ShelfAction {
     Continue(PathBuf),
@@ -89,6 +116,21 @@ pub struct ReaderApp {
     /// 最近一次写到磁盘的内容，用来判断是否需要再写
     written: Saved,
     written_at: std::time::Instant,
+
+    // 划线笔记
+    notes: notes::NoteFile,
+    /// 当前笔记属于哪个书编号
+    notes_book: Option<String>,
+    /// (按下处, 当前处)，未排序
+    sel: Option<(TextPos, TextPos)>,
+    selecting: bool,
+    menu: Option<Menu>,
+    note_edit: Option<NoteEdit>,
+    last_color: HlColor,
+    show_notes: bool,
+    notes_filter: Option<HlColor>,
+    notes_only_text: bool,
+    confirm_remove: Option<PathBuf>,
 }
 
 impl ReaderApp {
@@ -146,6 +188,17 @@ impl ReaderApp {
             rules_edit: String::new(),
             written: Saved::default(),
             written_at: std::time::Instant::now(),
+            notes: notes::NoteFile::default(),
+            notes_book: None,
+            sel: None,
+            selecting: false,
+            menu: None,
+            note_edit: None,
+            last_color: HlColor::Yellow,
+            show_notes: false,
+            notes_filter: None,
+            notes_only_text: false,
+            confirm_remove: None,
         };
         app.written = app.saved.clone();
         app.rules_edit = app.saved.settings.custom_rules.join("\n");
@@ -213,7 +266,80 @@ impl ReaderApp {
         self.hits.clear();
         self.search_query.clear();
         self.toc_filter.clear();
+        self.sel = None;
+        self.menu = None;
         self.go_to(chapter, Target::Offset(scroll));
+        self.load_notes();
+    }
+
+    // -----------------------------------------------------------------------
+    // 划线笔记
+
+    /// 读入本书笔记，并在当前处理结果里重新定位每条划线。
+    fn load_notes(&mut self) {
+        let Some(book) = &self.book else { return };
+        let Some(id) = self.saved.record(&book.path).map(|r| r.id.clone()) else { return };
+        if self.notes_book.as_deref() != Some(id.as_str()) {
+            self.notes = notes::load(&id);
+            self.notes_book = Some(id);
+        }
+        let mut changed = false;
+        for h in &mut self.notes.highlights {
+            match notes::resolve(book, &h.anchor) {
+                Some(a) => {
+                    changed |= a != h.anchor;
+                    h.anchor = a;
+                    h.lost = false;
+                }
+                None => h.lost = true,
+            }
+        }
+        if changed {
+            self.save_notes();
+        }
+    }
+
+    fn save_notes(&mut self) {
+        if let Some(id) = &self.notes_book
+            && let Err(e) = notes::store(id, &self.notes)
+        {
+            self.error = Some(format!("保存笔记失败：{e}"));
+        }
+    }
+
+    /// 排好序的选区（空选区返回 None）。
+    fn sel_range(&self) -> Option<(TextPos, TextPos)> {
+        let (a, b) = self.sel?;
+        (a != b).then(|| (a.min(b), a.max(b)))
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.sel_range()?;
+        notes::text_between(self.book.as_ref()?, &self.paras, a, b)
+    }
+
+    /// 把当前选区划线；返回新划线 id。
+    fn add_highlight(&mut self, color: HlColor) -> Option<u64> {
+        let (start, end) = self.sel_range()?;
+        let book = self.book.as_ref()?;
+        let paras = &self.paras;
+        let anchor = Anchor { chapter: self.chapter, start, end, quote: String::new() };
+        let id = notes::add(
+            &mut self.notes.highlights,
+            anchor,
+            color,
+            |s, e| notes::text_between(book, paras, s, e).unwrap_or_default(),
+            state::now(),
+        );
+        self.last_color = color;
+        self.sel = None;
+        self.menu = None;
+        self.save_notes();
+        Some(id)
+    }
+
+    fn highlight_mut(&mut self, id: u64) -> Option<&mut notes::Highlight> {
+        self.notes.highlights.iter_mut().find(|h| h.id == id)
     }
 
     fn go_to(&mut self, chapter: usize, target: Target) {
@@ -222,6 +348,8 @@ impl ReaderApp {
         if chapter != self.chapter || self.paras.is_empty() {
             self.paras = book.paragraphs(chapter);
             self.content_h = 0.0;
+            self.sel = None;
+            self.menu = None;
         }
         self.chapter = chapter;
         self.jump_to_para = None;
@@ -442,6 +570,7 @@ impl ReaderApp {
         });
         if find {
             self.show_search = true;
+            self.show_notes = false;
             self.focus_search = true;
         }
         if open {
@@ -457,18 +586,30 @@ impl ReaderApp {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
         if esc {
-            if self.fullscreen {
+            if self.menu.is_some() || self.sel.is_some() {
+                self.menu = None;
+                self.sel = None;
+            } else if self.fullscreen {
                 self.set_fullscreen(ctx, false);
             } else if self.show_settings {
                 self.show_settings = false;
             } else if self.show_search {
                 self.show_search = false;
+            } else if self.show_notes {
+                self.show_notes = false;
             } else {
                 self.show_toc = false;
             }
         }
         if typing || self.view != View::Read || self.book.is_none() {
             return;
+        }
+        // Ctrl/⌘+C 在 egui 里是 Copy 事件，不是按键
+        if self.sel.is_some()
+            && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+            && let Some(t) = self.selected_text()
+        {
+            ctx.copy_text(t);
         }
         let (right, left, pgdn, pgup, down, up, home, end) = ctx.input_mut(|i| {
             (
@@ -548,6 +689,17 @@ impl ReaderApp {
                         && self.show_search
                     {
                         self.focus_search = true;
+                        self.show_notes = false;
+                    }
+                    let n = self.notes.highlights.len();
+                    let label = if n > 0 { format!("📝 笔记 {n}") } else { "📝 笔记".into() };
+                    if ui
+                        .toggle_value(&mut self.show_notes, label)
+                        .on_hover_text("本书的划线和笔记")
+                        .clicked()
+                        && self.show_notes
+                    {
+                        self.show_search = false;
                     }
                 }
                 ui.toggle_value(&mut self.show_settings, "Aa 设置")
@@ -730,6 +882,143 @@ impl ReaderApp {
         }
     }
 
+    fn notes_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(book) = &self.book else { return };
+        let mut jump = None;
+        let mut export = false;
+        let mut delete = None;
+        egui::Panel::right("notes")
+            .resizable(true)
+            .default_size(320.0)
+            .min_size(220.0)
+            .show(ui, |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.heading("笔记");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let any = !self.notes.highlights.is_empty();
+                        if ui
+                            .add_enabled(any, Button::new("导出…"))
+                            .on_hover_text("存成 Markdown 文件，可粘贴到备忘录、Obsidian 等")
+                            .clicked()
+                        {
+                            export = true;
+                        }
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.selectable_label(self.notes_filter.is_none(), "全部").clicked() {
+                        self.notes_filter = None;
+                    }
+                    for c in HlColor::ALL {
+                        let mut b = Button::new("").fill(c.solid()).min_size([18.0, 18.0].into()).corner_radius(9.0);
+                        if self.notes_filter == Some(c) {
+                            b = b.stroke(Stroke::new(2.0, ui.visuals().strong_text_color()));
+                        }
+                        if ui.add(b).on_hover_text(format!("只看{}色", c.label())).clicked() {
+                            self.notes_filter = Some(c);
+                        }
+                    }
+                    ui.checkbox(&mut self.notes_only_text, "只看写了笔记的");
+                });
+                ui.separator();
+
+                let mut list: Vec<&notes::Highlight> = self
+                    .notes
+                    .highlights
+                    .iter()
+                    .filter(|h| self.notes_filter.is_none_or(|c| h.color == c))
+                    .filter(|h| !self.notes_only_text || !h.note.trim().is_empty())
+                    .collect();
+                list.sort_by_key(|h| (h.lost, h.anchor.chapter, h.anchor.start));
+                if list.is_empty() {
+                    ui.label(
+                        RichText::new(if self.notes.highlights.is_empty() {
+                            "还没有划线。\n\n在正文上按住鼠标拖动选中文字，就能划线、写笔记。"
+                        } else {
+                            "没有符合筛选条件的划线。"
+                        })
+                        .weak(),
+                    );
+                }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let mut group: Option<Option<usize>> = None;
+                    for h in list {
+                        let g = (!h.lost).then_some(h.anchor.chapter);
+                        if group != Some(g) {
+                            ui.add_space(4.0);
+                            let title = match g {
+                                Some(c) => book.chapters.get(c).map_or(String::new(), |c| c.title.clone()),
+                                None => "找不到原文（书的内容变了）".into(),
+                            };
+                            ui.label(RichText::new(title).small().weak());
+                            group = Some(g);
+                        }
+                        let item = egui::Frame::new()
+                            .inner_margin(egui::Margin { left: 12, right: 4, top: 4, bottom: 4 })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let mut quote: String = h.anchor.quote.chars().take(90).collect();
+                                if h.anchor.quote.chars().count() > 90 {
+                                    quote.push('…');
+                                }
+                                ui.label(quote.replace('\n', " "));
+                                if !h.note.trim().is_empty() {
+                                    ui.label(RichText::new(format!("📝 {}", h.note.trim())).strong());
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(state::ago(h.updated)).small().weak());
+                                    if h.lost && ui.small_button("删除").clicked() {
+                                        delete = Some(h.id);
+                                    }
+                                });
+                            })
+                            .response;
+                        let bar = Rect::from_min_size(item.rect.min, Vec2::new(4.0, item.rect.height()));
+                        ui.painter().rect_filled(bar, 2.0, h.color.solid());
+                        if !h.lost {
+                            let r = ui
+                                .interact(item.rect, Id::unique(("note-item", h.id)), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("跳到原文");
+                            if r.hovered() {
+                                ui.painter().rect_stroke(
+                                    item.rect,
+                                    4.0,
+                                    Stroke::new(1.0, ui.visuals().weak_text_color()),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if r.clicked() {
+                                jump = Some((h.anchor.chapter, h.anchor.start.para));
+                            }
+                        }
+                        ui.separator();
+                    }
+                });
+            });
+        if let Some(id) = delete {
+            self.notes.highlights.retain(|h| h.id != id);
+            self.save_notes();
+        }
+        if let Some((c, p)) = jump {
+            self.go_to(c, Target::Para(p));
+        }
+        if export && let Some(book) = &self.book {
+            let md = notes::export_markdown(&book.title, book, &self.notes.highlights);
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("导出笔记")
+                .set_file_name(format!("{} 笔记.md", book.title))
+                .add_filter("Markdown", &["md"])
+                .save_file()
+                && let Err(e) = std::fs::write(&path, md)
+            {
+                self.error = Some(format!("导出失败：{e}"));
+            }
+        }
+    }
+
     fn reading(&mut self, ui: &mut egui::Ui) {
         let Some(book) = &self.book else { return };
         let settings = &self.saved.settings;
@@ -740,6 +1029,17 @@ impl ReaderApp {
         let pending = self.pending_scroll.take();
         let mut nav: Option<i32> = None;
         let mut toc = false;
+
+        // 选区 / 菜单的变化先记下来，闭包外再写回（闭包里借用着 self.book）
+        let dark = theme.dark();
+        let indent = if settings.indent { 2 } else { 0 };
+        let sel_bg = if dark { Color32::from_rgb(0x3A, 0x5A, 0x80) } else { Color32::from_rgb(0xB3, 0xD4, 0xFC) };
+        let sel = self.sel_range();
+        let mut sel_update: Option<Option<(TextPos, TextPos)>> = None;
+        let mut selecting_update: Option<bool> = None;
+        let mut menu_update: Option<Option<Menu>> = None;
+        let mut autoscroll: Option<f32> = None;
+        let old_scroll = self.scroll_y;
 
         let out = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme.background()))
@@ -775,12 +1075,123 @@ impl ReaderApp {
                             );
                             ui.add_space(fs * 0.8);
 
+                            let mut laid: Laid = Vec::with_capacity(self.paras.len());
+                            let mut lens = Vec::with_capacity(self.paras.len());
                             for (i, r) in self.paras.iter().enumerate() {
-                                let job = paragraph_job(&book.text[r.clone()], settings, col, highlight);
-                                let galley = ui.painter().layout_job(job);
-                                let resp = ui.add(egui::Label::new(galley));
+                                let text = &book.text[r.clone()];
+                                let len = text.chars().count();
+                                // 着色层：搜索命中 < 划线 < 选区
+                                let mut layers: Vec<(Range<usize>, Color32)> = Vec::new();
+                                if let Some(q) = highlight.filter(|q| !q.is_empty()) {
+                                    for (b, m) in text.match_indices(q) {
+                                        let s = text[..b].chars().count();
+                                        layers.push((s..s + m.chars().count(), theme.highlight()));
+                                    }
+                                }
+                                for (rg, c, _) in notes::para_spans(&self.notes.highlights, self.chapter, i, len) {
+                                    layers.push((rg, c.fill(dark)));
+                                }
+                                if let Some((a, b)) = sel
+                                    && a.para <= i
+                                    && i <= b.para
+                                {
+                                    let s = if a.para == i { a.ch } else { 0 };
+                                    let e = if b.para == i { b.ch } else { len };
+                                    if s < e {
+                                        layers.push((s..e, sel_bg));
+                                    }
+                                }
+                                let segs = notes::segments(text, &layers);
+                                let galley = ui.painter().layout_job(paragraph_job(text, settings, col, &segs));
+                                let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                                ui.painter().galley(rect.min, galley.clone(), theme.text());
                                 if jump == Some(i) {
-                                    jump_y = Some(resp.rect.top() - content_top);
+                                    jump_y = Some(rect.top() - content_top);
+                                }
+                                laid.push((rect, galley));
+                                lens.push(len);
+                            }
+
+                            // 有笔记的划线：末尾画个小圆点
+                            for h in self.notes.highlights.iter().filter(|h| {
+                                !h.lost && h.anchor.chapter == self.chapter && !h.note.trim().is_empty()
+                            }) {
+                                if let Some(rc) = caret_rect(&laid, indent, h.anchor.end) {
+                                    // 行高比字高，字在行内垂直居中：圆点放在字的右上角
+                                    let glyph_top = rc.top() + (rc.height() - settings.font_size) / 2.0;
+                                    let dot = Pos2::new(rc.right() + 3.0, glyph_top + 2.0);
+                                    ui.painter().circle_filled(dot, 3.5, h.color.solid());
+                                }
+                            }
+
+                            // 拖动选字 / 点击划线
+                            if let Some((first, _)) = laid.first() {
+                                let bottom = laid.last().map_or(first.bottom(), |(r, _)| r.bottom());
+                                let area = Rect::from_min_max(first.min, Pos2::new(first.left() + col, bottom));
+                                let resp = ui
+                                    .interact(area, Id::unique("reader-text"), Sense::click_and_drag())
+                                    .on_hover_cursor(egui::CursorIcon::Text);
+                                let at = |p: Pos2| hit(&laid, &lens, indent, p);
+                                let highlight_at = |t: TextPos, with_note: bool| {
+                                    notes::para_spans(&self.notes.highlights, self.chapter, t.para, lens[t.para])
+                                        .into_iter()
+                                        .rev()
+                                        .filter(|(r, ..)| r.contains(&t.ch))
+                                        .map(|(.., id)| id)
+                                        .find(|id| {
+                                            !with_note
+                                                || self.notes.highlights.iter().any(|h| h.id == *id && !h.note.trim().is_empty())
+                                        })
+                                };
+                                if resp.drag_started() {
+                                    if let Some(p) = ui.input(|i| i.pointer.press_origin()).and_then(at) {
+                                        sel_update = Some(Some((p, p)));
+                                        selecting_update = Some(true);
+                                        menu_update = Some(None);
+                                    }
+                                } else if resp.dragged()
+                                    && self.selecting
+                                    && let Some(pp) = resp.interact_pointer_pos()
+                                {
+                                    if let (Some(p), Some((a, _))) = (at(pp), self.sel) {
+                                        sel_update = Some(Some((a, p)));
+                                    }
+                                    // 拖到可见区上下边缘时自动滚动
+                                    let clip = ui.clip_rect();
+                                    if pp.y > clip.bottom() - 30.0 {
+                                        autoscroll = Some(14.0);
+                                    } else if pp.y < clip.top() + 30.0 {
+                                        autoscroll = Some(-14.0);
+                                    }
+                                }
+                                if resp.drag_stopped() {
+                                    selecting_update = Some(false);
+                                    match sel_update.flatten().or(self.sel) {
+                                        Some((a, b)) if a != b => {
+                                            let pos = caret_rect(&laid, indent, a.max(b))
+                                                .map_or(first.left_bottom(), |r| r.left_bottom());
+                                            menu_update = Some(Some(Menu::Selection(pos)));
+                                        }
+                                        _ => sel_update = Some(None),
+                                    }
+                                }
+                                if resp.clicked() {
+                                    let p = resp.interact_pointer_pos();
+                                    sel_update = Some(None);
+                                    menu_update = Some(
+                                        p.and_then(|p| at(p).and_then(|t| highlight_at(t, false)).map(|id| Menu::Highlight(id, p))),
+                                    );
+                                }
+                                if !self.selecting
+                                    && let Some(p) = resp.hover_pos()
+                                    && let Some(id) = at(p).and_then(|t| highlight_at(t, true))
+                                    && let Some(h) = self.notes.highlights.iter().find(|h| h.id == id)
+                                {
+                                    let note = h.note.trim().to_string();
+                                    resp.on_hover_ui_at_pointer(|ui| {
+                                        ui.set_max_width(320.0);
+                                        ui.label(note);
+                                    });
                                 }
                             }
 
@@ -823,6 +1234,23 @@ impl ReaderApp {
         self.scroll_y = area.state.clamped_offset().y;
         self.viewport_h = area.inner_rect.height();
         self.content_h = area.content_size.y;
+
+        if let Some(s) = sel_update {
+            self.sel = s;
+        }
+        if let Some(s) = selecting_update {
+            self.selecting = s;
+        }
+        if let Some(m) = menu_update {
+            self.menu = m;
+        } else if (self.scroll_y - old_scroll).abs() > 1.0 {
+            self.menu = None; // 菜单是按屏幕位置放的，滚动后就对不上了
+        }
+        if let Some(d) = autoscroll {
+            let max = (self.content_h - self.viewport_h).max(0.0);
+            self.pending_scroll = Some((self.scroll_y + d).clamp(0.0, max));
+            ui.ctx().request_repaint();
+        }
         if let Some(y) = jump_y {
             // 把搜索命中的段落放在屏幕上方约 1/3 处
             self.pending_scroll = Some((y - self.viewport_h * 0.33).max(0.0));
@@ -913,9 +1341,15 @@ impl ReaderApp {
                 }
             }
             Some(ShelfAction::Remove(path)) => {
-                self.saved.books.retain(|b| b.path != path);
-                if self.book.as_ref().is_some_and(|b| b.path == path) {
-                    self.book = None;
+                let has_notes = self
+                    .saved
+                    .record(&path)
+                    .and_then(|r| notes::path_for(&r.id))
+                    .is_some_and(|p| p.exists());
+                if has_notes {
+                    self.confirm_remove = Some(path);
+                } else {
+                    self.remove_book(&path, false);
                 }
             }
             Some(ShelfAction::Relocate(old)) => {
@@ -927,6 +1361,21 @@ impl ReaderApp {
                 }
             }
             None => {}
+        }
+    }
+
+    fn remove_book(&mut self, path: &Path, delete_notes: bool) {
+        if delete_notes
+            && let Some(p) = self.saved.record(path).and_then(|r| notes::path_for(&r.id))
+            && let Err(e) = std::fs::remove_file(p)
+        {
+            self.error = Some(format!("删除笔记失败：{e}"));
+        }
+        self.saved.books.retain(|b| b.path != path);
+        if self.book.as_ref().is_some_and(|b| b.path == path) {
+            self.book = None;
+            self.notes = notes::NoteFile::default();
+            self.notes_book = None;
         }
     }
 
@@ -1095,6 +1544,8 @@ impl ReaderApp {
                         ("Shift+空格 / PageUp", "向上翻一屏"),
                         ("← / →", "上一章 / 下一章"),
                         ("↑ / ↓", "小幅滚动"),
+                        ("拖动鼠标", "选中文字（可划线、写笔记、复制）"),
+                        ("Ctrl/⌘ + C", "复制选中的文字"),
                         ("Ctrl/⌘ + F", "全书搜索"),
                         ("Ctrl/⌘ + O", "打开文件"),
                         ("Ctrl/⌘ + 加号 / 减号", "放大 / 缩小字号"),
@@ -1137,6 +1588,150 @@ impl ReaderApp {
         }
     }
 
+    /// 选区工具条 / 划线菜单。
+    fn popups(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.menu else { return };
+        let (pos, hid) = match menu {
+            Menu::Selection(p) => (p, None),
+            Menu::Highlight(id, p) => (p, Some(id)),
+        };
+        let current = hid.and_then(|id| self.notes.highlights.iter().find(|h| h.id == id));
+        if hid.is_some() && current.is_none() {
+            self.menu = None;
+            return;
+        }
+        let (cur_color, has_note) = current.map_or((None, false), |h| (Some(h.color), !h.note.trim().is_empty()));
+        let mut act = None;
+        let shown = egui::Area::new(Id::unique("hl-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos + Vec2::new(0.0, 6.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for c in HlColor::ALL {
+                            let mut b = Button::new("").fill(c.solid()).min_size([22.0, 22.0].into()).corner_radius(11.0);
+                            if cur_color == Some(c) {
+                                b = b.stroke(Stroke::new(2.0, ui.visuals().strong_text_color()));
+                            }
+                            let tip = if hid.is_some() { format!("改成{}色", c.label()) } else { format!("{}色划线", c.label()) };
+                            if ui.add(b).on_hover_text(tip).clicked() {
+                                act = Some(MenuAct::Color(c));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(if has_note { "改笔记" } else { "写笔记" }).clicked() {
+                            act = Some(MenuAct::Note);
+                        }
+                        if hid.is_none() {
+                            if ui.button("复制").clicked() {
+                                act = Some(MenuAct::Copy);
+                            }
+                        } else if ui.button("删除划线").clicked() {
+                            act = Some(MenuAct::Delete);
+                        }
+                    });
+                });
+            });
+        // 点菜单外面就关掉（点正文的情况由正文自己处理）
+        let outside = ctx.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !shown.response.rect.contains(p))
+        });
+        let Some(act) = act else {
+            if outside {
+                self.menu = None;
+            }
+            return;
+        };
+        self.menu = None;
+        match (act, hid) {
+            (MenuAct::Color(c), None) => {
+                self.add_highlight(c);
+            }
+            (MenuAct::Color(c), Some(id)) => {
+                if let Some(h) = self.highlight_mut(id) {
+                    h.color = c;
+                    h.updated = state::now();
+                }
+                self.last_color = c;
+                self.save_notes();
+            }
+            (MenuAct::Note, None) => {
+                if let Some(quote) = self.selected_text() {
+                    self.note_edit = Some(NoteEdit { id: None, quote, text: String::new(), focus: true });
+                }
+            }
+            (MenuAct::Note, Some(id)) => {
+                if let Some(h) = self.notes.highlights.iter().find(|h| h.id == id) {
+                    self.note_edit = Some(NoteEdit { id: Some(id), quote: h.anchor.quote.clone(), text: h.note.clone(), focus: true });
+                }
+            }
+            (MenuAct::Copy, _) => {
+                if let Some(t) = self.selected_text() {
+                    ctx.copy_text(t);
+                }
+                self.sel = None;
+            }
+            (MenuAct::Delete, Some(id)) => {
+                self.notes.highlights.retain(|h| h.id != id);
+                self.save_notes();
+            }
+            (MenuAct::Delete, None) => {}
+        }
+    }
+
+    fn note_editor(&mut self, ctx: &egui::Context) {
+        let Some(edit) = &mut self.note_edit else { return };
+        let mut done: Option<bool> = None; // Some(true) 保存，Some(false) 取消
+        let resp = egui::Modal::new(Id::unique("note-edit")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(if edit.id.is_some() { "笔记" } else { "划线并写笔记" });
+            ui.add_space(6.0);
+            let mut quote: String = edit.quote.chars().take(120).collect();
+            if edit.quote.chars().count() > 120 {
+                quote.push('…');
+            }
+            ui.label(RichText::new(quote.replace('\n', " ")).weak());
+            ui.add_space(8.0);
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut edit.text)
+                    .desired_rows(6)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("写下你的想法…"),
+            );
+            if edit.focus {
+                r.request_focus();
+                edit.focus = false;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("保存").clicked() {
+                    done = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if resp.should_close() && done.is_none() {
+            done = Some(false);
+        }
+        let Some(save) = done else { return };
+        let Some(edit) = self.note_edit.take() else { return };
+        if !save {
+            return;
+        }
+        let id = match edit.id {
+            Some(id) => Some(id),
+            None => self.add_highlight(self.last_color),
+        };
+        if let Some(h) = id.and_then(|id| self.highlight_mut(id)) {
+            h.note = edit.text.trim().to_string();
+            h.updated = state::now();
+        }
+        self.save_notes();
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
         if let Some(msg) = &self.error {
             let mut close = false;
@@ -1152,6 +1747,43 @@ impl ReaderApp {
             });
             if close || resp.should_close() {
                 self.error = None;
+            }
+        }
+
+        if let Some(path) = self.confirm_remove.clone() {
+            let n = self
+                .saved
+                .record(&path)
+                .map(|r| r.id.clone())
+                .map_or(0, |id| notes::load(&id).highlights.len());
+            let mut choice: Option<Option<bool>> = None; // Some(None) 取消
+            let resp = egui::Modal::new(Id::unique("confirm-remove")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading("移出书架");
+                ui.add_space(6.0);
+                ui.label(format!("这本书有 {n} 条划线和笔记。移出书架后要保留它们吗？"));
+                ui.label(RichText::new("保留的话，以后重新打开这本书，划线和笔记还在。").weak());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("移出，保留笔记").clicked() {
+                        choice = Some(Some(false));
+                    }
+                    if ui.button("移出，并删除笔记").clicked() {
+                        choice = Some(Some(true));
+                    }
+                    if ui.button("取消").clicked() {
+                        choice = Some(None);
+                    }
+                });
+            });
+            if resp.should_close() && choice.is_none() {
+                choice = Some(None);
+            }
+            if let Some(c) = choice {
+                self.confirm_remove = None;
+                if let Some(del) = c {
+                    self.remove_book(&path, del);
+                }
             }
         }
 
@@ -1194,12 +1826,16 @@ impl eframe::App for ReaderApp {
             }
             if self.show_search {
                 self.search_panel(ui);
+            } else if self.show_notes {
+                self.notes_panel(ui);
             }
             self.reading(ui);
+            self.popups(&ctx);
         } else {
             self.shelf(ui);
         }
         self.settings_window(&ctx);
+        self.note_editor(&ctx);
         self.overlays(&ctx);
         self.sync_progress();
         self.persist(false);
@@ -1215,7 +1851,7 @@ impl eframe::App for ReaderApp {
     }
 }
 
-fn paragraph_job(text: &str, s: &Settings, width: f32, highlight: Option<&str>) -> LayoutJob {
+fn paragraph_job(text: &str, s: &Settings, width: f32, segs: &[(Range<usize>, Option<Color32>)]) -> LayoutJob {
     let fmt = TextFormat {
         font_id: FontId::new(s.font_size, FontFamily::Name(READER_FAMILY.into())),
         color: s.theme.text(),
@@ -1228,21 +1864,32 @@ fn paragraph_job(text: &str, s: &Settings, width: f32, highlight: Option<&str>) 
     if s.indent {
         job.append("\u{3000}\u{3000}", 0.0, fmt.clone());
     }
-    match highlight {
-        Some(q) if !q.is_empty() && text.contains(q) => {
-            let mut hl = fmt.clone();
-            hl.background = s.theme.highlight();
-            let mut last = 0;
-            for (i, m) in text.match_indices(q) {
-                job.append(&text[last..i], 0.0, fmt.clone());
-                job.append(m, 0.0, hl.clone());
-                last = i + m.len();
-            }
-            job.append(&text[last..], 0.0, fmt);
+    for (r, bg) in segs {
+        let mut f = fmt.clone();
+        if let Some(c) = bg {
+            f.background = *c;
         }
-        _ => job.append(text, 0.0, fmt),
+        job.append(&text[r.clone()], 0.0, f);
     }
     job
+}
+
+/// 屏幕坐标 → 段内位置。指针在段与段之间时取上面那段。
+fn hit(laid: &Laid, lens: &[usize], indent: usize, pos: Pos2) -> Option<TextPos> {
+    let (first, _) = laid.first()?;
+    if pos.y < first.top() {
+        return Some(TextPos::default());
+    }
+    let i = laid.iter().rposition(|(r, _)| r.top() <= pos.y)?;
+    let (r, g) = &laid[i];
+    let c = g.cursor_from_pos(pos - r.min).index.0;
+    Some(TextPos { para: i, ch: c.saturating_sub(indent).min(lens[i]) })
+}
+
+/// 段内位置 → 该处光标的屏幕矩形。
+fn caret_rect(laid: &Laid, indent: usize, p: TextPos) -> Option<Rect> {
+    let (r, g) = laid.get(p.para)?;
+    Some(g.pos_from_cursor(egui::text::CCursor::new(p.ch + indent)).translate(r.min.to_vec2()))
 }
 
 fn pick_txt() -> Option<PathBuf> {

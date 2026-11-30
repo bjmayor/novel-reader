@@ -113,6 +113,9 @@ pub struct BookRecord {
     pub last_read: u64,
     #[serde(default)]
     pub encoding: Encoding,
+    /// 固定编号（笔记文件按它命名），“重新定位”后不变
+    #[serde(default)]
+    pub id: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -145,12 +148,16 @@ impl Saved {
                 progress: 0.0,
                 last_read: 0,
                 encoding: Encoding::Auto,
+                id: String::new(),
             },
         };
         self.books.insert(0, rec);
         let rec = &mut self.books[0];
         rec.title = title.to_string();
         rec.last_read = now();
+        if rec.id.is_empty() {
+            rec.id = new_id(path);
+        }
         rec
     }
 }
@@ -158,7 +165,34 @@ impl Saved {
 /// 存档文件：macOS ~/Library/Application Support/novel-reader/library.json，
 /// Windows %APPDATA%\\novel-reader\\data\\library.json，Linux ~/.local/share/novel-reader/library.json
 pub fn store_path() -> Option<PathBuf> {
-    eframe::storage_dir("novel-reader").map(|d| d.join("library.json"))
+    data_dir().map(|d| d.join("library.json"))
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    eframe::storage_dir("novel-reader")
+}
+
+/// 新书编号：路径 + 当前纳秒的哈希，16 位十六进制。
+pub fn new_id(seed: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut h);
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// 先写临时文件再改名，避免写到一半断电把文件弄坏。
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 pub fn load() -> Saved {
@@ -168,15 +202,9 @@ pub fn load() -> Saved {
         .unwrap_or_default()
 }
 
-/// 先写临时文件再改名，避免写到一半断电把存档弄坏。
 pub fn store(saved: &Saved) -> std::io::Result<()> {
     let Some(path) = store_path() else { return Ok(()) };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?)?;
-    std::fs::rename(&tmp, &path)
+    write_atomic(&path, &serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?)
 }
 
 pub fn now() -> u64 {
@@ -194,5 +222,24 @@ pub fn ago(ts: u64) -> String {
         3600..86400 => format!("{} 小时前", d / 3600),
         86400..2_592_000 => format!("{} 天前", d / 86400),
         _ => format!("{} 个月前", d / 2_592_000),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_assigns_stable_id() {
+        let mut s = Saved::default();
+        let p = Path::new("/tmp/a.txt");
+        let id = s.touch(p, "a").id.clone();
+        assert_eq!(id.len(), 16);
+        s.touch(Path::new("/tmp/b.txt"), "b");
+        assert_eq!(s.touch(p, "a").id, id, "再次打开不应换编号");
+        // 旧存档里没有 id 字段也能读
+        let old = r#"{"books":[{"path":"/x.txt","title":"x","chapter":0,"chapter_title":"","scroll":0,"progress":0,"last_read":0}]}"#;
+        let s: Saved = serde_json::from_str(old).unwrap();
+        assert!(s.books[0].id.is_empty());
     }
 }

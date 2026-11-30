@@ -784,9 +784,15 @@ impl ReaderApp {
                                 }
                             }
 
-                            if ch.hidden > 0 {
+                            let note = match (ch.hidden, ch.repeated) {
+                                (0, 0) => None,
+                                (h, 0) => Some(format!("本章已净化 {h} 处广告")),
+                                (0, r) => Some(format!("本章已去掉 {r} 行重复内容")),
+                                (h, r) => Some(format!("本章已净化 {h} 处广告、去掉 {r} 行重复内容")),
+                            };
+                            if let Some(note) = note {
                                 ui.label(
-                                    RichText::new(format!("本章已净化 {} 处广告（可在设置里关闭）", ch.hidden))
+                                    RichText::new(format!("{note}（可在设置里关闭）"))
                                         .size(13.0)
                                         .color(theme.text().gamma_multiply(0.5)),
                                 );
@@ -1040,9 +1046,9 @@ impl ReaderApp {
                         ui.end_row();
                     }
 
-                    ui.label("广告净化");
+                    ui.label("净化正文");
                     ui.vertical(|ui| {
-                        ui.checkbox(&mut s.purify, "隐藏网站广告、求票等无关内容");
+                        ui.checkbox(&mut s.purify, "隐藏网站广告、求票，去掉重复贴了两遍的段落");
                         if s.purify {
                             ui.collapsing("自定义屏蔽词", |ui| {
                                 ui.label(RichText::new("每行一个；包含它的整段都会隐藏").weak());

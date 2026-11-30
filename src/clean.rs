@@ -124,6 +124,77 @@ pub fn trim(s: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
+// 重复段落
+//
+// 网上抓下来的 TXT 常见毛病：一章写完，又把本章开头几十行原样贴一遍（有时还丢了
+// 后引号、拆错了行）。这里找出“和前文连续多行一致”的片段并去掉。
+
+/// 至少连续这么多行、这么多字和前文一致，才算重复（避免误删“轰！”“是！”这类短句）。
+const REPEAT_MIN_LINES: usize = 3;
+const REPEAT_MIN_CHARS: usize = 40;
+/// 重复片段中间允许夹几行对不上的（被拆开的行、改过一两个字的行）。
+const REPEAT_MAX_GAP: usize = 2;
+
+/// 比较用：只留文字和数字，忽略标点、引号、空格。
+pub fn repeat_key(line: &str) -> String {
+    line.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// `keys[..ctx]` 是上文（只用来比对，不会被删）。返回每行是否是重复内容。
+pub fn find_repeats(keys: &[String], ctx: usize) -> Vec<bool> {
+    let n = keys.len();
+    let mut first = std::collections::HashMap::<&str, usize>::with_capacity(n);
+    for (i, k) in keys.iter().enumerate() {
+        if !k.is_empty() {
+            first.entry(k.as_str()).or_insert(i);
+        }
+    }
+    let mut dup = vec![false; n];
+    let mut i = ctx;
+    while i < n {
+        let j = match first.get(keys[i].as_str()) {
+            Some(&j) if j < i => j,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        // 从 i（副本）和 j（原文）同步往后比
+        let (mut a, mut b) = (i, j);
+        let (mut lines, mut chars, mut gap, mut end) = (0, 0, 0, i);
+        while a < n && b < i {
+            let k = keys[a].as_str();
+            if !k.is_empty() && k == keys[b] {
+                lines += 1;
+                chars += k.chars().count();
+                a += 1;
+                b += 1;
+                end = a;
+                gap = 0;
+            } else if let Some(skip) = (1..=REPEAT_MAX_GAP + 1).find(|&s| b + s < i && !k.is_empty() && k == keys[b + s]) {
+                b += skip; // 副本少了几行
+            } else {
+                gap += 1; // 副本多出/改动了一行
+                if gap > REPEAT_MAX_GAP {
+                    break;
+                }
+                a += 1;
+            }
+        }
+        if lines >= REPEAT_MIN_LINES && chars >= REPEAT_MIN_CHARS {
+            if keys[end..].iter().all(|k| k.is_empty()) {
+                end = n; // 重复片段后面只剩“…………”之类，一起去掉
+            }
+            dup[i..end].iter_mut().for_each(|d| *d = true);
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    dup
+}
+
+// ---------------------------------------------------------------------------
 // 固定宽度断行
 
 /// 检测“按固定字数硬换行”的文件，返回行宽。
@@ -262,6 +333,43 @@ mod tests {
             }
         }
         assert_eq!(detect_wrap_width(&wrapped), Some(20));
+    }
+
+    fn keys(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| repeat_key(l)).collect()
+    }
+
+    #[test]
+    fn repeated_tail_removed() {
+        let body = [
+            "悟空拜别了菩提祖师，驾起筋斗云回到花果山。",
+            "众猴见大王回来，一齐跪下磕头。",
+            "“大王，你可算回来了！”",
+            "“轰！”",
+            "悟空问明缘由，原来是混世魔王趁他不在，抢走了许多小猴。",
+            "他大怒，当即去找那魔王算账。",
+            // 网站贴上的重复：丢了后引号、一行被拆成两行
+            "悟空拜别了菩提祖师，驾起筋斗云回到花果山。",
+            "众猴见大王回来，",
+            "一齐跪下磕头。",
+            "“大王，你可算回来了！",
+            "“轰！",
+            "悟空问明缘由，原来是混世魔王趁他不在，抢走了许多小猴。",
+        ];
+        let dup = find_repeats(&keys(&body), 0);
+        assert_eq!(dup, [vec![false; 6], vec![true; 6]].concat());
+    }
+
+    #[test]
+    fn short_repeats_kept() {
+        // 作者自己重复的短句、口号不能删
+        let body = ["“再小点！”", "葫芦又缩了一圈。", "“再小点！”", "“再小点！”", "“轰轰轰……”", "“轰轰轰……”", "“哎哟……”"];
+        assert!(find_repeats(&keys(&body), 0).iter().all(|d| !d));
+        // 上文只参与比对
+        let ctx = ["他转身离开了这座破旧的山神庙，往北走去。", "身后传来一阵阵狼嚎，他头也不回。", "天色渐渐暗了下来，雪越下越大。"];
+        let mut all = keys(&ctx);
+        all.extend(keys(&ctx));
+        assert_eq!(find_repeats(&all, 3), [false, false, false, true, true, true]);
     }
 
     #[test]

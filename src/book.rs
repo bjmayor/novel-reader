@@ -61,6 +61,8 @@ pub struct Chapter {
     pub body: Range<usize>,
     /// 净化时隐藏/修改的行数
     pub hidden: usize,
+    /// 去掉的重复行数
+    pub repeated: usize,
 }
 
 /// 打开一本书时的处理选项（任一项变化都需要重新处理整本书）。
@@ -185,6 +187,8 @@ pub fn process(raw: &str, chapters: Vec<Chapter>, opts: &LoadOptions) -> (String
     };
     let mut out = String::with_capacity(raw.len());
     let mut result = Vec::with_capacity(chapters.len());
+    // 上一部分的比对用文字：超长章节被拆开后，重复内容可能跨在两部分之间
+    let mut prev_keys: Vec<String> = Vec::new();
     for ch in chapters {
         let head = out.len();
         let heading = &raw[ch.head..ch.body.start];
@@ -194,6 +198,42 @@ pub fn process(raw: &str, chapters: Vec<Chapter>, opts: &LoadOptions) -> (String
         }
         let body_start = out.len();
         let mut hidden = 0;
+
+        // 第一遍：净化，收集行（None = 空行，表示段落结束）
+        struct Line<'a> {
+            raw: &'a str,
+            raw_len: usize,
+            text: std::borrow::Cow<'a, str>,
+        }
+        let mut lines: Vec<Option<Line>> = Vec::new();
+        for line in raw[ch.body.clone()].split('\n') {
+            let t = trim(line);
+            if t.is_empty() {
+                lines.push(None);
+                continue;
+            }
+            let Some(text) = cleaner.clean(t) else {
+                hidden += 1;
+                continue;
+            };
+            if text != t {
+                hidden += 1;
+            }
+            lines.push(Some(Line { raw: line, raw_len: line.trim_end().chars().count(), text }));
+        }
+
+        // 第二遍：找出和前文重复的行
+        let continued = ch.head == ch.body.start && !result.is_empty();
+        let ctx = if continued { std::mem::take(&mut prev_keys) } else { Vec::new() };
+        let ctx_len = ctx.len();
+        let mut keys = ctx;
+        keys.extend(lines.iter().flatten().map(|l| clean::repeat_key(&l.text)));
+        let dup = if opts.purify { clean::find_repeats(&keys, ctx_len) } else { vec![false; keys.len()] };
+        let repeated = dup.iter().filter(|&&d| d).count();
+        prev_keys = keys.split_off(ctx_len);
+
+        // 第三遍：输出，必要时合并断行
+        let mut dup = dup[ctx_len..].iter();
         // (当前段落, 它最后一行原始字数)
         let mut cur: Option<(String, usize)> = None;
         let flush = |cur: &mut Option<(String, usize)>, out: &mut String| {
@@ -202,28 +242,22 @@ pub fn process(raw: &str, chapters: Vec<Chapter>, opts: &LoadOptions) -> (String
                 out.push('\n');
             }
         };
-        for line in raw[ch.body.clone()].split('\n') {
-            let t = trim(line);
-            if t.is_empty() {
+        for line in lines {
+            let Some(line) = line else {
                 flush(&mut cur, &mut out); // 空行 = 段落结束
                 continue;
-            }
-            let raw_len = line.trim_end().chars().count();
-            let Some(cleaned) = cleaner.clean(t) else {
-                hidden += 1;
-                continue;
             };
-            if cleaned != t {
-                hidden += 1;
+            if dup.next() == Some(&true) {
+                continue;
             }
             match &mut cur {
-                Some((p, last)) if reflow.should_merge(*last, line, &cleaned) => {
-                    clean::join(p, &cleaned);
-                    *last = raw_len;
+                Some((p, last)) if reflow.should_merge(*last, line.raw, &line.text) => {
+                    clean::join(p, &line.text);
+                    *last = line.raw_len;
                 }
                 _ => {
                     flush(&mut cur, &mut out);
-                    cur = Some((cleaned.into_owned(), raw_len));
+                    cur = Some((line.text.into_owned(), line.raw_len));
                 }
             }
         }
@@ -233,6 +267,7 @@ pub fn process(raw: &str, chapters: Vec<Chapter>, opts: &LoadOptions) -> (String
             head,
             body: body_start..out.len(),
             hidden,
+            repeated,
         });
     }
     (out, result)
@@ -387,7 +422,7 @@ pub fn split_chapters(text: &str) -> Vec<Chapter> {
 
 fn push_split(chapters: &mut Vec<Chapter>, text: &str, title: String, head: usize, body: Range<usize>) {
     if body.len() <= MAX_CHAPTER_BYTES {
-        chapters.push(Chapter { title, head, body, hidden: 0 });
+        chapters.push(Chapter { title, head, body, hidden: 0, repeated: 0 });
     } else {
         push_chunks(chapters, text, Some(&title), head, body, MAX_CHAPTER_BYTES);
     }
@@ -426,7 +461,7 @@ fn push_chunks(
             None => format!("第 {} 部分", k + 1),
         };
         let h = if k == 0 { head } else { r.start };
-        chapters.push(Chapter { title, head: h, body: r, hidden: 0 });
+        chapters.push(Chapter { title, head: h, body: r, hidden: 0, repeated: 0 });
     }
 }
 
@@ -567,6 +602,20 @@ mod tests {
     }
 
     #[test]
+    fn process_removes_repeated_tail() {
+        let body = "悟空拜别了菩提祖师，驾起筋斗云回到花果山。\n众猴见大王回来，一齐跪下磕头。\n“大王，你可算回来了！”\n";
+        let raw = format!("第1章 回山\n{body}他大怒。\n{body}…………\n第2章 下海\n悟空去东海借兵器。\n");
+        let opts = LoadOptions { purify: true, ..Default::default() };
+        let (text, chs) = process(&raw, split_chapters(&raw), &opts);
+        assert_eq!(chs[0].repeated, 4);
+        assert_eq!(&text[chs[0].body.clone()], format!("{body}他大怒。\n"));
+        assert_eq!(chs[1].repeated, 0);
+        // 关掉净化就原样保留
+        let (_, chs) = process(&raw, split_chapters(&raw), &LoadOptions::default());
+        assert_eq!(chs[0].repeated, 0);
+    }
+
+    #[test]
     fn process_reflows_hard_wrapped_text() {
         // 每行硬切 20 字，段首用全角空格缩进
         let para = "天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏闰余成岁律吕调阳云腾致雨露结为霜金生丽水。";
@@ -611,12 +660,32 @@ mod tests {
             println!("  {}  ({} 字节)", c.title, c.body.len());
         }
         let hidden: usize = book.chapters.iter().map(|c| c.hidden).sum();
-        println!("  净化 {hidden} 处");
+        let repeated: usize = book.chapters.iter().map(|c| c.repeated).sum();
+        let rep_chs = book.chapters.iter().filter(|c| c.repeated > 0).count();
+        println!("  净化 {hidden} 处，去重 {repeated} 行（{rep_chs} 章）");
         for c in book.chapters.iter().filter(|c| c.hidden > 0).take(3) {
             println!("    {} 隐藏 {}", c.title, c.hidden);
         }
         for r in book.paragraphs(1).iter().take(4) {
             println!("  | {}", &book.text[r.clone()]);
+        }
+        // 处理后仍在同一章里出现两次的长句（应该很少）
+        let mut left = 0;
+        for (i, c) in book.chapters.iter().enumerate() {
+            let mut seen = std::collections::HashSet::new();
+            for r in book.paragraphs(i) {
+                let p = &book.text[r];
+                if p.chars().count() >= 20 && !seen.insert(p) {
+                    left += 1;
+                    if left <= 5 {
+                        println!("  残留重复 {}：{p}", c.title);
+                    }
+                }
+            }
+        }
+        println!("  残留重复长句 {left} 处");
+        if let Ok(dump) = std::env::var("DUMP") {
+            std::fs::write(dump, &book.text).unwrap();
         }
         let biggest = book.chapters.iter().map(|c| c.body.len()).max().unwrap();
         println!("  最长一章 {biggest} 字节");

@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
+
+use crate::clean::{self, Cleaner, Reflow, ZhConvert, trim};
 use serde::{Deserialize, Serialize};
 
 /// 单章超过这个字节数（约 4 万汉字）就拆成几部分，避免一次排版过多文字。
@@ -57,6 +59,18 @@ pub struct Chapter {
     pub head: usize,
     /// 正文字节区间（不含标题行）。
     pub body: Range<usize>,
+    /// 净化时隐藏/修改的行数
+    pub hidden: usize,
+}
+
+/// 打开一本书时的处理选项（任一项变化都需要重新处理整本书）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoadOptions {
+    pub encoding: Encoding,
+    pub purify: bool,
+    pub custom_rules: Vec<String>,
+    pub reflow: bool,
+    pub convert: ZhConvert,
 }
 
 pub struct Book {
@@ -75,13 +89,14 @@ pub struct Hit {
 }
 
 impl Book {
-    pub fn open(path: &Path, encoding: Encoding) -> Result<Book, String> {
+    pub fn open(path: &Path, opts: &LoadOptions) -> Result<Book, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("无法读取文件：{e}"))?;
         if bytes.is_empty() {
             return Err("这个文件是空的。".into());
         }
-        let (text, encoding) = decode(bytes, encoding);
-        let chapters = split_chapters(&text);
+        let (raw, encoding) = decode(bytes, opts.encoding);
+        let raw = clean::convert(raw, opts.convert);
+        let (text, chapters) = process(&raw, split_chapters(&raw), opts);
         let title = path
             .file_stem()
             .map(|s| s.to_string_lossy().trim_matches(['《', '》', ' ']).to_string())
@@ -96,7 +111,7 @@ impl Book {
         })
     }
 
-    /// 某一章的段落（每个非空行一段，已去掉首尾空白），返回字节区间。
+    /// 某一章的段落（处理后每段一行），返回字节区间。
     pub fn paragraphs(&self, chapter: usize) -> Vec<Range<usize>> {
         let Some(ch) = self.chapters.get(chapter) else {
             return Vec::new();
@@ -160,9 +175,67 @@ fn snippet(text: &str, pos: usize, len: usize) -> String {
         .replace('\u{3000}', "")
 }
 
-fn trim(s: &str) -> &str {
-    // char::is_whitespace 已包含全角空格 U+3000
-    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+
+/// 按章重建正文：标题行原样保留，正文每段一行（已净化、已合并断行）。
+pub fn process(raw: &str, chapters: Vec<Chapter>, opts: &LoadOptions) -> (String, Vec<Chapter>) {
+    let cleaner = Cleaner::new(opts.purify, &opts.custom_rules);
+    let reflow = Reflow {
+        width: if opts.reflow { clean::detect_wrap_width(raw) } else { None },
+        indent: clean::uses_indent(raw),
+    };
+    let mut out = String::with_capacity(raw.len());
+    let mut result = Vec::with_capacity(chapters.len());
+    for ch in chapters {
+        let head = out.len();
+        let heading = &raw[ch.head..ch.body.start];
+        out.push_str(heading);
+        if !heading.is_empty() && !heading.ends_with('\n') {
+            out.push('\n');
+        }
+        let body_start = out.len();
+        let mut hidden = 0;
+        // (当前段落, 它最后一行原始字数)
+        let mut cur: Option<(String, usize)> = None;
+        let flush = |cur: &mut Option<(String, usize)>, out: &mut String| {
+            if let Some((p, _)) = cur.take() {
+                out.push_str(&p);
+                out.push('\n');
+            }
+        };
+        for line in raw[ch.body.clone()].split('\n') {
+            let t = trim(line);
+            if t.is_empty() {
+                flush(&mut cur, &mut out); // 空行 = 段落结束
+                continue;
+            }
+            let raw_len = line.trim_end().chars().count();
+            let Some(cleaned) = cleaner.clean(t) else {
+                hidden += 1;
+                continue;
+            };
+            if cleaned != t {
+                hidden += 1;
+            }
+            match &mut cur {
+                Some((p, last)) if reflow.should_merge(*last, line, &cleaned) => {
+                    clean::join(p, &cleaned);
+                    *last = raw_len;
+                }
+                _ => {
+                    flush(&mut cur, &mut out);
+                    cur = Some((cleaned.into_owned(), raw_len));
+                }
+            }
+        }
+        flush(&mut cur, &mut out);
+        result.push(Chapter {
+            title: ch.title,
+            head,
+            body: body_start..out.len(),
+            hidden,
+        });
+    }
+    (out, result)
 }
 
 // ---------------------------------------------------------------------------
@@ -224,10 +297,10 @@ fn normalize_newlines(text: String) -> String {
 // 章节
 
 static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^第[0-9０-９零〇一二三四五六七八九十百千万两]{1,12}[章节回卷集部篇](.*)$").unwrap()
+    Regex::new(r"^第[0-9０-９零〇一二三四五六七八九十百千万两]{1,12}[章节節回卷集部篇](.*)$").unwrap()
 });
 static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:序章|序言|序|楔子|引子|前言|尾声|后记|番外|终章|完本感言|上架感言)(.*)$").unwrap()
+    Regex::new(r"^(?:序章|序言|序|楔子|引子|前言|尾声|尾聲|后记|後記|番外|终章|終章|完本感言|上架感言)(.*)$").unwrap()
 });
 static ENGLISH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^chapter\s*\d+(.*)$").unwrap());
@@ -243,7 +316,7 @@ pub fn is_heading(line: &str) -> bool {
         return false;
     }
     let first = line.chars().next().unwrap();
-    if !matches!(first, '第' | '序' | '楔' | '引' | '前' | '尾' | '后' | '番' | '终' | '完' | '上' | 'C' | 'c') {
+    if !matches!(first, '第' | '序' | '楔' | '引' | '前' | '尾' | '后' | '後' | '番' | '终' | '終' | '完' | '上' | 'C' | 'c') {
         return false;
     }
     let rest = if let Some(c) = NUMBERED.captures(line) {
@@ -314,7 +387,7 @@ pub fn split_chapters(text: &str) -> Vec<Chapter> {
 
 fn push_split(chapters: &mut Vec<Chapter>, text: &str, title: String, head: usize, body: Range<usize>) {
     if body.len() <= MAX_CHAPTER_BYTES {
-        chapters.push(Chapter { title, head, body });
+        chapters.push(Chapter { title, head, body, hidden: 0 });
     } else {
         push_chunks(chapters, text, Some(&title), head, body, MAX_CHAPTER_BYTES);
     }
@@ -353,7 +426,7 @@ fn push_chunks(
             None => format!("第 {} 部分", k + 1),
         };
         let h = if k == 0 { head } else { r.start };
-        chapters.push(Chapter { title, head: h, body: r });
+        chapters.push(Chapter { title, head: h, body: r, hidden: 0 });
     }
 }
 
@@ -476,13 +549,57 @@ mod tests {
         assert_eq!(book.chapter_of(book.chapters[1].head), 1);
     }
 
+    #[test]
+    fn process_purifies_and_keeps_headings() {
+        let raw = "第1章 出世\n石猴出世。\n天才一秒记住本站地址：www.example.com\n他看了看四周。www.biquge.com\n\n第2章 拜师\n悟空拜师。\n";
+        let opts = LoadOptions { purify: true, reflow: true, ..Default::default() };
+        let (text, chs) = process(raw, split_chapters(raw), &opts);
+        assert_eq!(chs.len(), 2);
+        assert_eq!(chs[0].hidden, 2);
+        assert_eq!(&text[chs[0].body.clone()], "石猴出世。\n他看了看四周。\n");
+        assert!(text[chs[1].head..].starts_with("第2章 拜师\n"));
+        assert_eq!(chs[1].hidden, 0);
+
+        let off = LoadOptions::default();
+        let (text, chs) = process(raw, split_chapters(raw), &off);
+        assert_eq!(chs[0].hidden, 0);
+        assert!(text.contains("www.example.com"));
+    }
+
+    #[test]
+    fn process_reflows_hard_wrapped_text() {
+        // 每行硬切 20 字，段首用全角空格缩进
+        let para = "天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏闰余成岁律吕调阳云腾致雨露结为霜金生丽水。";
+        let mut raw = String::from("第一章 开篇\n");
+        for _ in 0..30 {
+            let chars: Vec<char> = format!("　　{para}").chars().collect();
+            for chunk in chars.chunks(22) {
+                raw.push_str(&chunk.iter().collect::<String>());
+                raw.push('\n');
+            }
+        }
+        let opts = LoadOptions { reflow: true, ..Default::default() };
+        let (text, chs) = process(&raw, split_chapters(&raw), &opts);
+        let book = Book { path: PathBuf::new(), title: "t".into(), text, encoding: Encoding::Utf8, chapters: chs };
+        let paras = book.paragraphs(0);
+        assert_eq!(paras.len(), 30, "每段应合并成一行");
+        assert_eq!(&book.text[paras[0].clone()], para);
+    }
+
+    #[test]
+    fn traditional_headings() {
+        assert!(is_heading("第一節 入門"));
+        assert!(is_heading("尾聲"));
+        assert!(is_heading("後記"));
+    }
+
     /// 用真实文件检查：NOVEL=/path/to/book.txt cargo test --release real_file -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_file() {
         let path = std::env::var("NOVEL").expect("设置 NOVEL 环境变量");
         let t = std::time::Instant::now();
-        let book = Book::open(Path::new(&path), Encoding::Auto).unwrap();
+        let book = Book::open(Path::new(&path), &LoadOptions { purify: true, reflow: true, ..Default::default() }).unwrap();
         let open = t.elapsed();
         let t = std::time::Instant::now();
         let hits = book.search("石猴");
@@ -492,6 +609,14 @@ mod tests {
         );
         for c in book.chapters.iter().take(3).chain(book.chapters.iter().rev().take(2)) {
             println!("  {}  ({} 字节)", c.title, c.body.len());
+        }
+        let hidden: usize = book.chapters.iter().map(|c| c.hidden).sum();
+        println!("  净化 {hidden} 处");
+        for c in book.chapters.iter().filter(|c| c.hidden > 0).take(3) {
+            println!("    {} 隐藏 {}", c.title, c.hidden);
+        }
+        for r in book.paragraphs(1).iter().take(4) {
+            println!("  | {}", &book.text[r.clone()]);
         }
         let biggest = book.chapters.iter().map(|c| c.body.len()).max().unwrap();
         println!("  最长一章 {biggest} 字节");

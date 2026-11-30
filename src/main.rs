@@ -3,6 +3,7 @@
 
 mod app;
 mod book;
+mod clean;
 mod fonts;
 mod state;
 
@@ -23,7 +24,11 @@ fn main() -> eframe::Result {
             .with_app_id("novel-reader")
             .with_inner_size([1100.0, 800.0])
             .with_min_inner_size([520.0, 380.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .unwrap_or_default(),
+            ),
         ..Default::default()
     };
     eframe::run_native(

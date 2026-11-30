@@ -7,6 +7,7 @@ use eframe::egui::Color32;
 use serde::{Deserialize, Serialize};
 
 use crate::book::Encoding;
+use crate::clean::ZhConvert;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
@@ -72,6 +73,13 @@ pub struct Settings {
     pub theme: Theme,
     /// "黑体" / "宋体" / … / "file:/path/to/font.ttf"；None = 跟随界面
     pub font: Option<String>,
+    /// 隐藏广告行
+    pub purify: bool,
+    /// 自定义屏蔽词
+    pub custom_rules: Vec<String>,
+    /// 修复固定宽度断行
+    pub reflow: bool,
+    pub convert: ZhConvert,
 }
 
 impl Default for Settings {
@@ -84,6 +92,10 @@ impl Default for Settings {
             indent: true,
             theme: Theme::Sepia,
             font: Some("宋体".into()),
+            purify: true,
+            custom_rules: Vec::new(),
+            reflow: true,
+            convert: ZhConvert::None,
         }
     }
 }

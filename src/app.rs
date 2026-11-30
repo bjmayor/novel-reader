@@ -9,7 +9,8 @@ use eframe::egui::{
     ViewportCommand, text::LayoutJob,
 };
 
-use crate::book::{Book, Encoding, Hit, MAX_HITS};
+use crate::book::{Book, Encoding, Hit, LoadOptions, MAX_HITS};
+use crate::clean::ZhConvert;
 use crate::fonts::{self, FontOption, READER_FAMILY};
 use crate::state::{self, Saved, Settings, Theme};
 
@@ -32,7 +33,7 @@ enum Target {
 
 struct Loading {
     path: PathBuf,
-    encoding: Encoding,
+    opts: LoadOptions,
     rx: Receiver<Result<Book, String>>,
 }
 
@@ -80,6 +81,10 @@ pub struct ReaderApp {
 
     fullscreen: bool,
     window_title: String,
+
+    /// 当前这本书是用哪些处理选项打开的；设置变了就重新处理
+    loaded_opts: Option<LoadOptions>,
+    rules_edit: String,
 
     /// 最近一次写到磁盘的内容，用来判断是否需要再写
     written: Saved,
@@ -137,10 +142,13 @@ impl ReaderApp {
             applied_theme: None,
             fullscreen: false,
             window_title: String::new(),
+            loaded_opts: None,
+            rules_edit: String::new(),
             written: Saved::default(),
             written_at: std::time::Instant::now(),
         };
         app.written = app.saved.clone();
+        app.rules_edit = app.saved.settings.custom_rules.join("\n");
 
         // 命令行 / “打开方式” 传进来的文件优先，否则自动打开上次读的书
         let start = initial.or_else(|| {
@@ -159,18 +167,29 @@ impl ReaderApp {
     // -----------------------------------------------------------------------
     // 打开 / 切换
 
+    fn load_options(&self, path: &Path, encoding: Option<Encoding>) -> LoadOptions {
+        let s = &self.saved.settings;
+        LoadOptions {
+            encoding: encoding
+                .or_else(|| self.saved.record(path).map(|r| r.encoding))
+                .unwrap_or_default(),
+            purify: s.purify,
+            custom_rules: s.custom_rules.clone(),
+            reflow: s.reflow,
+            convert: s.convert,
+        }
+    }
+
     fn open(&mut self, ctx: &egui::Context, path: PathBuf, encoding: Option<Encoding>) {
-        let encoding = encoding
-            .or_else(|| self.saved.record(&path).map(|r| r.encoding))
-            .unwrap_or_default();
+        let opts = self.load_options(&path, encoding);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
-        let p = path.clone();
+        let (p, o) = (path.clone(), opts.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Book::open(&p, encoding));
+            let _ = tx.send(Book::open(&p, &o));
             ctx.request_repaint();
         });
-        self.loading = Some(Loading { path, encoding, rx });
+        self.loading = Some(Loading { path, opts, rx });
     }
 
     fn pick_and_open(&mut self, ctx: &egui::Context) {
@@ -179,9 +198,10 @@ impl ReaderApp {
         }
     }
 
-    fn install_book(&mut self, book: Book, encoding: Encoding) {
+    fn install_book(&mut self, book: Book, opts: LoadOptions) {
         let rec = self.saved.touch(&book.path, &book.title);
-        rec.encoding = encoding;
+        rec.encoding = opts.encoding;
+        self.loaded_opts = Some(opts);
         let last = book.chapters.len().saturating_sub(1);
         let (chapter, scroll) = if rec.chapter <= last {
             (rec.chapter, rec.scroll)
@@ -334,12 +354,16 @@ impl ReaderApp {
         if let Some(loading) = &self.loading {
             match loading.rx.try_recv() {
                 Ok(Ok(book)) => {
-                    let enc = loading.encoding;
+                    let opts = loading.opts.clone();
                     self.loading = None;
-                    self.install_book(book, enc);
+                    self.install_book(book, opts);
                 }
                 Ok(Err(e)) => {
                     self.error = Some(format!("打不开 “{}”\n\n{e}", file_name(&loading.path)));
+                    // 重新处理当前这本书失败时，别反复重试
+                    if self.book.as_ref().is_some_and(|b| b.path == loading.path) {
+                        self.loaded_opts = Some(loading.opts.clone());
+                    }
                     self.loading = None;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -348,6 +372,15 @@ impl ReaderApp {
                 }
                 Err(TryRecvError::Empty) => {}
             }
+        }
+
+        // 净化 / 断行 / 繁简设置变了：用新选项重新处理当前这本书（位置会保留）
+        if self.loading.is_none()
+            && let Some(path) = self.book.as_ref().map(|b| b.path.clone())
+            && self.loaded_opts.as_ref() != Some(&self.load_options(&path, None))
+        {
+            self.sync_progress();
+            self.open(ctx, path, None);
         }
 
         // 字体：系统字体找完之后（或选的是字体文件）再安装
@@ -751,6 +784,13 @@ impl ReaderApp {
                                 }
                             }
 
+                            if ch.hidden > 0 {
+                                ui.label(
+                                    RichText::new(format!("本章已净化 {} 处广告（可在设置里关闭）", ch.hidden))
+                                        .size(13.0)
+                                        .color(theme.text().gamma_multiply(0.5)),
+                                );
+                            }
                             ui.add_space(fs * 2.0);
                             ui.separator();
                             ui.add_space(fs);
@@ -999,6 +1039,47 @@ impl ReaderApp {
                         });
                         ui.end_row();
                     }
+
+                    ui.label("广告净化");
+                    ui.vertical(|ui| {
+                        ui.checkbox(&mut s.purify, "隐藏网站广告、求票等无关内容");
+                        if s.purify {
+                            ui.collapsing("自定义屏蔽词", |ui| {
+                                ui.label(RichText::new("每行一个；包含它的整段都会隐藏").weak());
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.rules_edit)
+                                        .desired_rows(3)
+                                        .desired_width(220.0)
+                                        .hint_text("例如：某某小说网"),
+                                );
+                                let rules: Vec<String> = self
+                                    .rules_edit
+                                    .lines()
+                                    .map(|l| l.trim().to_string())
+                                    .filter(|l| !l.is_empty())
+                                    .collect();
+                                if ui.add_enabled(rules != s.custom_rules, Button::new("应用")).clicked() {
+                                    s.custom_rules = rules;
+                                }
+                            });
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("合并断行");
+                    ui.checkbox(&mut s.reflow, "修复按固定字数硬换行的文件（自动检测）");
+                    ui.end_row();
+
+                    ui.label("繁简转换");
+                    egui::ComboBox::from_id_salt("zhconvert")
+                        .selected_text(s.convert.label())
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for c in ZhConvert::ALL {
+                                ui.selectable_value(&mut s.convert, c, c.label());
+                            }
+                        });
+                    ui.end_row();
                 });
 
                 ui.add_space(8.0);
@@ -1023,6 +1104,7 @@ impl ReaderApp {
                 ui.add_space(4.0);
                 if ui.button("恢复默认设置").clicked() {
                     self.saved.settings = Settings::default();
+                    self.rules_edit.clear();
                 }
             });
         self.show_settings = open;

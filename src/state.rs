@@ -1,0 +1,186 @@
+//! 需要保存到磁盘的数据：阅读设置 + 书架（每本书的进度）。
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use eframe::egui::Color32;
+use serde::{Deserialize, Serialize};
+
+use crate::book::Encoding;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    Paper,
+    Sepia,
+    Green,
+    Night,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 4] = [Theme::Paper, Theme::Sepia, Theme::Green, Theme::Night];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Paper => "白纸",
+            Theme::Sepia => "羊皮纸",
+            Theme::Green => "护眼绿",
+            Theme::Night => "夜间",
+        }
+    }
+
+    pub fn background(self) -> Color32 {
+        match self {
+            Theme::Paper => Color32::from_rgb(0xFA, 0xFA, 0xF7),
+            Theme::Sepia => Color32::from_rgb(0xF4, 0xEC, 0xD8),
+            Theme::Green => Color32::from_rgb(0xCC, 0xE8, 0xCF),
+            Theme::Night => Color32::from_rgb(0x1C, 0x1C, 0x1E),
+        }
+    }
+
+    pub fn text(self) -> Color32 {
+        match self {
+            Theme::Paper => Color32::from_rgb(0x22, 0x22, 0x22),
+            Theme::Sepia => Color32::from_rgb(0x3B, 0x30, 0x26),
+            Theme::Green => Color32::from_rgb(0x1F, 0x33, 0x24),
+            Theme::Night => Color32::from_rgb(0xB4, 0xB4, 0xB0),
+        }
+    }
+
+    pub fn highlight(self) -> Color32 {
+        match self {
+            Theme::Night => Color32::from_rgb(0x6A, 0x55, 0x10),
+            _ => Color32::from_rgb(0xFF, 0xE0, 0x6B),
+        }
+    }
+
+    pub fn dark(self) -> bool {
+        self == Theme::Night
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub font_size: f32,
+    /// 行高 = 字号 × line_spacing
+    pub line_spacing: f32,
+    /// 段间距，单位：字号
+    pub para_spacing: f32,
+    /// 正文最大宽度（像素）
+    pub max_width: f32,
+    pub indent: bool,
+    pub theme: Theme,
+    /// "黑体" / "宋体" / … / "file:/path/to/font.ttf"；None = 跟随界面
+    pub font: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font_size: 21.0,
+            line_spacing: 1.8,
+            para_spacing: 0.7,
+            max_width: 820.0,
+            indent: true,
+            theme: Theme::Sepia,
+            font: Some("宋体".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BookRecord {
+    pub path: PathBuf,
+    pub title: String,
+    pub chapter: usize,
+    pub chapter_title: String,
+    /// 本章内的滚动位置（像素）
+    pub scroll: f32,
+    /// 全书进度 0~1
+    pub progress: f32,
+    pub last_read: u64,
+    #[serde(default)]
+    pub encoding: Encoding,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub settings: Settings,
+    /// 最近读的排在最前
+    pub books: Vec<BookRecord>,
+}
+
+impl Saved {
+    pub fn record(&self, path: &Path) -> Option<&BookRecord> {
+        self.books.iter().find(|b| b.path == path)
+    }
+
+    pub fn record_mut(&mut self, path: &Path) -> Option<&mut BookRecord> {
+        self.books.iter_mut().find(|b| b.path == path)
+    }
+
+    /// 把某本书放到书架最前面（没有就新建）。
+    pub fn touch(&mut self, path: &Path, title: &str) -> &mut BookRecord {
+        let rec = match self.books.iter().position(|b| b.path == path) {
+            Some(i) => self.books.remove(i),
+            None => BookRecord {
+                path: path.to_path_buf(),
+                title: title.to_string(),
+                chapter: 0,
+                chapter_title: String::new(),
+                scroll: 0.0,
+                progress: 0.0,
+                last_read: 0,
+                encoding: Encoding::Auto,
+            },
+        };
+        self.books.insert(0, rec);
+        let rec = &mut self.books[0];
+        rec.title = title.to_string();
+        rec.last_read = now();
+        rec
+    }
+}
+
+/// 存档文件：macOS ~/Library/Application Support/novel-reader/library.json，
+/// Windows %APPDATA%\\novel-reader\\data\\library.json，Linux ~/.local/share/novel-reader/library.json
+pub fn store_path() -> Option<PathBuf> {
+    eframe::storage_dir("novel-reader").map(|d| d.join("library.json"))
+}
+
+pub fn load() -> Saved {
+    store_path()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// 先写临时文件再改名，避免写到一半断电把存档弄坏。
+pub fn store(saved: &Saved) -> std::io::Result<()> {
+    let Some(path) = store_path() else { return Ok(()) };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?)?;
+    std::fs::rename(&tmp, &path)
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn ago(ts: u64) -> String {
+    let d = now().saturating_sub(ts);
+    match d {
+        0..60 => "刚刚".into(),
+        60..3600 => format!("{} 分钟前", d / 60),
+        3600..86400 => format!("{} 小时前", d / 3600),
+        86400..2_592_000 => format!("{} 天前", d / 86400),
+        _ => format!("{} 个月前", d / 2_592_000),
+    }
+}

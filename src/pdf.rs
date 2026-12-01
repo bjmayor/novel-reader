@@ -126,7 +126,8 @@ pub fn open(path: &Path, password: Option<&str>) -> Result<Opened, OpenError> {
             texts
         }
     };
-    let outline = outline(&doc, sizes.len());
+    let mut outline = outline(&doc, sizes.len());
+    fix_targets(&mut outline, &texts, |p| renders_blank(&doc, p));
     let titles = page_titles(sizes.len(), &outline);
     let has_text = texts.iter().any(|t| t.chars().any(|c| !c.is_whitespace()));
     let title = path
@@ -280,6 +281,32 @@ pub fn tidy(s: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// 有些转换出来的书在每章前插一张空白页，书签指着空白页，跳过去只看到一片白。
+/// 书签指向的页没有文字、渲染出来也是空白（`blank`）时，改指后面两页里
+/// 含有书签标题的那页（只比字母、数字、汉字，不管标点），没有就改指第一张不空白的页。
+pub fn fix_targets(outline: &mut [Outline], texts: &[String], blank: impl Fn(usize) -> bool) {
+    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let no_text = |p: usize| texts.get(p).is_some_and(|t| t.trim().is_empty());
+    let mut memo = std::collections::HashMap::new();
+    let mut is_blank = |p: usize| *memo.entry(p).or_insert_with(|| no_text(p) && blank(p));
+    for o in outline {
+        if !no_text(o.page) || !is_blank(o.page) {
+            continue;
+        }
+        let title = squash(&o.title);
+        let near: Vec<usize> = (o.page + 1..=o.page + 2).filter(|&p| p < texts.len()).collect();
+        let titled = near.iter().copied().find(|&p| !title.is_empty() && squash(&texts[p]).contains(&title));
+        if let Some(p) = titled.or_else(|| near.iter().copied().find(|&p| !is_blank(p))) {
+            o.page = p;
+        }
+    }
+}
+
+/// 渲染成小图看看是不是一片白（只用来判断书签指着的空白页）。
+fn renders_blank(doc: &PdfDocument<'static>, page: usize) -> bool {
+    render(doc, page, 80, false).is_ok_and(|img| img.pixels.iter().all(|c| c.r() > 245 && c.g() > 245 && c.b() > 245))
 }
 
 /// 每页的“章节标题”：第 N 页，有书签时加上该页所在的书签。
@@ -603,6 +630,24 @@ mod tests {
     }
 
     #[test]
+    fn bookmarks_on_blank_pages_move_to_the_title() {
+        let o = |t: &str, page| Outline { title: t.into(), page, level: 0 };
+        // 第 5 页没有文字但有插图（不空白）
+        let texts: Vec<String> =
+            ["正文", "", "", "第七章：事务，提交\n内容", "  ", "", "第八章", "", "译序"].map(String::from).into();
+        let blank = |p: usize| p != 5;
+        let mut out = vec![
+            o("第七章：事务、提交", 1), // 空白页 → 两页后才是标题（标点不同也算）
+            o("第八章", 4),             // 空白页 → 下一页是插图、再下一页有标题
+            o("简介", 7),               // 空白页 → 后面没有标题：改到第一张不空白的页
+            o("插图", 5),               // 插图页：不动
+            o("正文", 0),               // 本页有字：不动
+        ];
+        fix_targets(&mut out, &texts, blank);
+        assert_eq!(out.iter().map(|o| o.page).collect::<Vec<_>>(), [3, 6, 8, 5, 0]);
+    }
+
+    #[test]
     fn titles_follow_outline() {
         let o = |t: &str, page, level| Outline { title: t.into(), page, level };
         let t = page_titles(5, &[o("第一回", 1, 0), o("第一节", 1, 1), o("第二回", 3, 0)]);
@@ -714,6 +759,11 @@ mod live {
         let t = std::time::Instant::now();
         let o = super::open(std::path::Path::new(&path), None).map_err(|e| format!("{e:?}")).unwrap();
         println!("{} 页，用时 {:?}，书签 {} 条，有文字 {}", o.info.sizes.len(), t.elapsed(), o.info.outline.len(), o.info.has_text);
+        for e in &o.info.outline {
+            let r = &o.book.chapters[e.page].body;
+            let head: String = super::tidy(&o.book.text[r.clone()]).chars().take(16).collect();
+            println!("  {} → 第 {} 页：{head}", e.title, e.page + 1);
+        }
         let p = o.book.paragraphs(0);
         if let Some(r) = p.first() {
             let s: String = o.book.text[r.clone()].chars().take(200).collect();
@@ -725,4 +775,5 @@ mod live {
         println!("字符框 {} 个，有框 {} 个，前几个 {f:?}", b.len(), b.iter().flatten().count());
     }
 }
+
 

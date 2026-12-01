@@ -1372,8 +1372,8 @@ impl ReaderApp {
             Some(o) => o.iter().map(|e| (format!("{}{}", "　".repeat(e.level.min(6)), e.title), e.page)).collect(),
             None => book.chapters.iter().enumerate().map(|(i, c)| (c.title.clone(), i)).collect(),
         };
-        // 当前位置：最后一个不晚于当前章/页的条目
-        let current = entries.iter().rposition(|(_, c)| *c <= self.chapter).unwrap_or(0);
+        // 当前位置：最后一个不晚于当前章/页的条目（第一个书签之前的页没有）
+        let current = entries.iter().rposition(|(_, c)| *c <= self.chapter);
         let unit = if book.pdf { "页" } else { "章" };
         let total = book.chapters.len();
         let mut jump = None;
@@ -1404,14 +1404,14 @@ impl ReaderApp {
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
                 if self.toc_scroll_pending && filter.is_empty() {
                     let step = row_h + ui.spacing().item_spacing.y;
-                    area = area.vertical_scroll_offset((current as f32 * step - 200.0).max(0.0));
+                    area = area.vertical_scroll_offset((current.unwrap_or(0) as f32 * step - 200.0).max(0.0));
                     self.toc_scroll_pending = false;
                 }
                 area.show_rows(ui, row_h, items.len(), |ui, range| {
                     for &i in &items[range] {
                         let r = ui.add_sized(
                             [ui.available_width(), row_h],
-                            Button::selectable(i == current, &entries[i].0)
+                            Button::selectable(Some(i) == current, &entries[i].0)
                                 .truncate()
                                 .right_text(""),
                         );

@@ -12,7 +12,7 @@ dest="$2"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL -o "$tmp/pdfium.tgz" \
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$tmp/pdfium.tgz" \
   "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/$PDFIUM_VERSION/pdfium-$platform.tgz"
 tar -xzf "$tmp/pdfium.tgz" -C "$tmp"
 

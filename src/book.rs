@@ -466,7 +466,7 @@ pub fn split_chapters(text: &str) -> Vec<Chapter> {
     chapters
 }
 
-fn push_split(chapters: &mut Vec<Chapter>, text: &str, title: String, head: usize, body: Range<usize>) {
+pub fn push_split(chapters: &mut Vec<Chapter>, text: &str, title: String, head: usize, body: Range<usize>) {
     if body.len() <= MAX_CHAPTER_BYTES {
         chapters.push(Chapter { title, head, body, hidden: 0, repeated: 0 });
     } else {

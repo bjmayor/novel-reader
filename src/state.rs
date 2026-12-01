@@ -141,6 +141,23 @@ impl Saved {
         self.books.iter_mut().find(|b| b.path == path)
     }
 
+    /// 加到书架末尾（已在书架上就不动），还没打开过所以没有阅读时间。
+    pub fn add(&mut self, path: &Path, title: &str) {
+        if self.record(path).is_none() {
+            self.books.push(BookRecord {
+                path: path.to_path_buf(),
+                title: title.to_string(),
+                chapter: 0,
+                chapter_title: String::new(),
+                scroll: 0.0,
+                progress: 0.0,
+                last_read: 0,
+                encoding: Encoding::Auto,
+                id: new_id(path),
+            });
+        }
+    }
+
     /// 把某本书放到书架最前面（没有就新建）。
     pub fn touch(&mut self, path: &Path, title: &str) -> &mut BookRecord {
         let rec = match self.books.iter().position(|b| b.path == path) {

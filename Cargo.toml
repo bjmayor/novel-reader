@@ -1,8 +1,8 @@
 [package]
 name = "novel-reader"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
-description = "本地 TXT 小说阅读器"
+description = "本地 TXT / EPUB / PDF 阅读器"
 license = "MIT"
 repository = "https://github.com/bjmayor/novel-reader"
 
@@ -24,6 +24,9 @@ base64 = "0.22"
 # msedge-tts 同时带进了 ring 和 aws-lc-rs，启动时要指定一个
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+# EPUB 解压；读“图书”App 的书库清单（Books.plist）
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+plist = "1"
 
 [profile.release]
 opt-level = 3

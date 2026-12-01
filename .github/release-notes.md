@@ -14,4 +14,6 @@ Windows 和 Linux 版没有签名，系统第一次会拦一下，按下面做�
 - **Windows**：解压后双击「小说阅读器.exe」。如果出现“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**。
 - **Linux**：解压后运行 `./novel-reader`。想用「系统声音」朗读的话，先装 espeak-ng（如 `sudo apt install espeak-ng`）；Edge 和 AI 声音不需要。
 
+支持打开 TXT、EPUB、PDF。macOS 上还可以在书架点「从“图书”App 导入」，把“图书”App 里自己导入的 EPUB / PDF 加到书架（商店买的书有版权保护，打不开）。
+
 PDF 组件（PDFium）已经包含在安装包里，不需要另外安装。Windows 请保持 `pdfium.dll` 和「小说阅读器.exe」在同一个文件夹；Linux 请保持 `libpdfium.so` 和 `novel-reader` 在同一个目录。

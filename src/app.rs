@@ -11,7 +11,9 @@ use eframe::egui::{
     Sense, Stroke, TextFormat, Vec2, ViewportCommand, text::LayoutJob,
 };
 
+use crate::apple_books;
 use crate::book::{Book, Encoding, Hit, LoadOptions, MAX_HITS};
+use crate::epub::{self, is_epub};
 use crate::pdf::{self, OpenError};
 use crate::clean::ZhConvert;
 use crate::fonts::{self, FontOption, READER_FAMILY};
@@ -117,6 +119,14 @@ type VoicesResult = (Source, Result<Vec<Voice>, TtsError>);
 /// 本帧排好版的段落：屏幕位置 + 排版结果。
 type Laid = Vec<(Rect, Arc<Galley>)>;
 
+struct Import {
+    /// 正在后台读取书库
+    rx: Option<Receiver<Result<Vec<apple_books::Entry>, String>>>,
+    entries: Vec<apple_books::Entry>,
+    chosen: Vec<bool>,
+    filter: String,
+}
+
 enum ShelfAction {
     Continue(PathBuf),
     Remove(PathBuf),
@@ -188,6 +198,9 @@ pub struct ReaderApp {
     notes_filter: Option<HlColor>,
     notes_only_text: bool,
     confirm_remove: Option<PathBuf>,
+    /// 从“图书”App 导入的对话框
+    import: Option<Import>,
+    shelf_filter: String,
 
     // 朗读
     tts_cfg: TtsConfig,
@@ -281,6 +294,8 @@ impl ReaderApp {
             notes_filter: None,
             notes_only_text: false,
             confirm_remove: None,
+            import: None,
+            shelf_filter: String::new(),
             tts_cfg: tts_cfg.clone(),
             tts_written: tts_cfg.clone(),
             tts_sent: tts_cfg.clone(),
@@ -344,6 +359,8 @@ impl ReaderApp {
         std::thread::spawn(move || {
             let r = if is_pdf(&p) {
                 pdf::open(&p, password.as_deref()).map(|o| (o.book, Some((o.info, o.doc))))
+            } else if is_epub(&p) {
+                epub::open(&p, &o).map(|b| (b, None)).map_err(OpenError::Other)
             } else {
                 Book::open(&p, &o).map(|b| (b, None)).map_err(OpenError::Other)
             };
@@ -1109,7 +1126,7 @@ impl ReaderApp {
                     self.sync_progress();
                     self.view = View::Shelf;
                 }
-                if ui.button("📂 打开…").on_hover_text("打开 TXT 小说或 PDF（Ctrl/⌘+O）").clicked() {
+                if ui.button("📂 打开…").on_hover_text("打开 TXT 小说、EPUB 或 PDF（Ctrl/⌘+O）").clicked() {
                     self.pick_and_open(&ctx);
                 }
                 if self.book.is_some() && self.view == View::Shelf && ui.button("📖 回到阅读").clicked() {
@@ -1945,18 +1962,36 @@ impl ReaderApp {
                         ui.add_space(28.0);
                         ui.heading(RichText::new("我的书架").size(26.0));
                         ui.add_space(14.0);
-                        let open = Button::new(RichText::new("📂  打开 TXT / PDF…").size(18.0))
-                            .min_size([240.0, 46.0].into());
-                        if ui.add(open).clicked() {
-                            self.pick_and_open(&ctx);
-                        }
-                        ui.label(RichText::new("也可以直接把 .txt 或 .pdf 文件拖进这个窗口").weak());
+                        ui.horizontal(|ui| {
+                            let open = Button::new(RichText::new("📂  打开 TXT / EPUB / PDF…").size(18.0))
+                                .min_size([280.0, 46.0].into());
+                            if ui.add(open).clicked() {
+                                self.pick_and_open(&ctx);
+                            }
+                            if cfg!(target_os = "macos") {
+                                let import = Button::new(RichText::new("📚  从“图书”App 导入…").size(18.0))
+                                    .min_size([220.0, 46.0].into());
+                                if ui.add(import).on_hover_text("把“图书”App 里的 EPUB / PDF 加到书架（不复制文件）").clicked() {
+                                    self.start_import(&ctx);
+                                }
+                            }
+                        });
+                        ui.label(RichText::new("也可以直接把 .txt、.epub 或 .pdf 文件拖进这个窗口").weak());
                         ui.add_space(20.0);
 
                         if self.saved.books.is_empty() {
                             ui.label("书架还是空的。打开一本小说后，这里会记住你读到哪里，下次接着读。");
                         }
-                        for rec in &self.saved.books {
+                        if self.saved.books.len() > 6 {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.shelf_filter)
+                                    .hint_text("🔍 按书名查找")
+                                    .desired_width(240.0),
+                            );
+                            ui.add_space(8.0);
+                        }
+                        let filter = self.shelf_filter.trim().to_lowercase();
+                        for rec in self.saved.books.iter().filter(|r| filter.is_empty() || r.title.to_lowercase().contains(&filter)) {
                             let exists = rec.path.exists();
                             egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
                                 ui.set_width(col - 26.0);
@@ -1967,7 +2002,9 @@ impl ReaderApp {
                                     ui.label(format!("读到：{}　（{:.1}%）", rec.chapter_title, rec.progress * 100.0));
                                 }
                                 ui.add(egui::ProgressBar::new(rec.progress).desired_height(6.0));
-                                ui.label(RichText::new(format!("上次阅读：{}", state::ago(rec.last_read))).weak());
+                                if rec.last_read > 0 {
+                                    ui.label(RichText::new(format!("上次阅读：{}", state::ago(rec.last_read))).weak());
+                                }
                                 if !exists {
                                     ui.colored_label(
                                         Color32::from_rgb(0xC0, 0x39, 0x2B),
@@ -1976,7 +2013,8 @@ impl ReaderApp {
                                 }
                                 ui.horizontal(|ui| {
                                     if exists {
-                                        if ui.button("继续阅读").clicked() {
+                                        let label = if rec.chapter_title.is_empty() { "开始阅读" } else { "继续阅读" };
+                                        if ui.button(label).clicked() {
                                             action = Some(ShelfAction::Continue(rec.path.clone()));
                                         }
                                     } else if ui.button("重新找到这本书…").clicked() {
@@ -2024,6 +2062,132 @@ impl ReaderApp {
                 }
             }
             None => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 从“图书”App 导入
+
+    fn start_import(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        // 第一次读“图书”App 的目录时系统会弹窗询问，放到后台免得界面卡住
+        std::thread::spawn(move || {
+            let _ = tx.send(apple_books::scan());
+            ctx.request_repaint();
+        });
+        self.import = Some(Import { rx: Some(rx), entries: Vec::new(), chosen: Vec::new(), filter: String::new() });
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        let Some(imp) = &mut self.import else { return };
+        if let Some(rx) = &imp.rx {
+            match rx.try_recv() {
+                Ok(Ok(entries)) => {
+                    imp.chosen = vec![false; entries.len()];
+                    imp.entries = entries;
+                    imp.rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.error = Some(e);
+                    self.import = None;
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some("读取“图书”App 的书库时出错了。".into());
+                    self.import = None;
+                    return;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let saved = &self.saved;
+        let mut done: Option<bool> = None; // Some(true) 加入书架
+        let resp = egui::Modal::new(Id::unique("import-books")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading("从“图书”App 导入");
+            ui.add_space(4.0);
+            if imp.rx.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("正在读取书库…（如果系统询问是否允许访问其他 App 的数据，请点“允许”）");
+                });
+            } else if imp.entries.is_empty() {
+                ui.label("“图书”App 里没有 EPUB 或 PDF。");
+            } else {
+                ui.label(RichText::new("书不会复制，书架直接打开“图书”App 里的文件。商店买的书有版权保护，只能在“图书”App 里读。").weak());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut imp.filter).hint_text("🔍 按书名或作者查找").desired_width(220.0));
+                    let f = imp.filter.trim().to_lowercase();
+                    let selectable: Vec<usize> = (0..imp.entries.len())
+                        .filter(|&i| {
+                            let e = &imp.entries[i];
+                            e.status == apple_books::Status::Ok
+                                && saved.record(&e.path).is_none()
+                                && (f.is_empty() || e.title.to_lowercase().contains(&f) || e.author.to_lowercase().contains(&f))
+                        })
+                        .collect();
+                    let all = !selectable.is_empty() && selectable.iter().all(|&i| imp.chosen[i]);
+                    if ui.button(if all { "全不选" } else { "全选" }).clicked() {
+                        for i in selectable {
+                            imp.chosen[i] = !all;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let f = imp.filter.trim().to_lowercase();
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.6).auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, e) in imp.entries.iter().enumerate() {
+                        if !f.is_empty() && !e.title.to_lowercase().contains(&f) && !e.author.to_lowercase().contains(&f) {
+                            continue;
+                        }
+                        let on_shelf = saved.record(&e.path).is_some();
+                        let ok = e.status == apple_books::Status::Ok && !on_shelf;
+                        ui.horizontal(|ui| {
+                            let mut c = imp.chosen[i] && ok;
+                            let label = if e.author.is_empty() {
+                                e.title.clone()
+                            } else {
+                                let author: String = e.author.chars().take(20).collect();
+                                let more = if e.author.chars().count() > 20 { "…" } else { "" };
+                                format!("{}　— {author}{more}", e.title)
+                            };
+                            if ui.add_enabled(ok, egui::Checkbox::new(&mut c, label)).changed() {
+                                imp.chosen[i] = c;
+                            }
+                            let note = match e.status {
+                                _ if on_shelf => "已在书架".to_string(),
+                                apple_books::Status::Drm => "有版权保护".to_string(),
+                                apple_books::Status::Missing => "还在 iCloud 里，先在“图书”App 里下载".to_string(),
+                                apple_books::Status::Ok => e.kind.label().to_string(),
+                            };
+                            ui.label(RichText::new(note).weak().small());
+                        });
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let n = imp.chosen.iter().filter(|&&c| c).count();
+                if ui.add_enabled(n > 0, Button::new(format!("加入书架（{n} 本）"))).clicked() {
+                    done = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if resp.should_close() && done.is_none() {
+            done = Some(false);
+        }
+        if let Some(add) = done {
+            let imp = self.import.take().unwrap();
+            if add {
+                for (e, _) in imp.entries.iter().zip(&imp.chosen).filter(|(_, c)| **c) {
+                    self.saved.add(&e.path, &e.title);
+                }
+            }
         }
     }
 
@@ -2164,7 +2328,7 @@ impl ReaderApp {
                     }));
                     ui.end_row();
 
-                    if let Some(book) = self.book.as_ref().filter(|b| !b.pdf) {
+                    if let Some(book) = self.book.as_ref().filter(|b| !b.pdf && !is_epub(&b.path)) {
                         ui.label("文字编码");
                         ui.vertical(|ui| {
                             let mut chosen = book.encoding;
@@ -2598,6 +2762,7 @@ impl ReaderApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        self.import_dialog(ctx);
         if let Some(msg) = &self.error {
             let mut close = false;
             let resp = egui::Modal::new(Id::unique("error-modal")).show(ctx, |ui| {
@@ -2844,8 +3009,8 @@ fn caret_rect(laid: &Laid, indent: usize, p: TextPos) -> Option<Rect> {
 
 fn pick_txt() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("选择 TXT 小说或 PDF")
-        .add_filter("TXT 小说 / PDF", &["txt", "TXT", "pdf", "PDF"])
+        .set_title("选择 TXT 小说、EPUB 或 PDF")
+        .add_filter("TXT / EPUB / PDF", &["txt", "TXT", "epub", "EPUB", "pdf", "PDF"])
         .pick_file()
 }
 

@@ -1,6 +1,6 @@
 # 小说阅读器（novel-reader）
 
-本地 TXT 小说阅读器，也能看 PDF。几十 MB、几千章的 TXT 也能秒开，编码、章节、广告都自动处理，打开就能读。
+本地 TXT 小说阅读器，也能看 EPUB 和 PDF。几十 MB、几千章的 TXT 也能秒开，编码、章节、广告都自动处理，打开就能读。
 
 Rust + egui/eframe 0.37 写的桌面应用，支持 macOS / Windows / Linux。
 
@@ -24,6 +24,8 @@ Rust + egui/eframe 0.37 写的桌面应用，支持 macOS / Windows / Linux。
   - AI 声音（自己填 Key，按字数向服务商付费）：OpenAI 兼容接口（默认硅基流动 CosyVoice2）、Azure 语音、MiniMax、豆包（火山引擎 V3）
   - 在线声音出错（断网、Key 不对、余额不足）时自动改用系统声音接着读，也可以关掉
 - **PDF**：按原样逐页显示（连续滚动，可缩放、夜间反色），目录用 PDF 自带的书签（没有书签就列出每一页），全书搜索、划线笔记、导出、朗读都和 TXT 一样能用（读完一页接着读下一页）。加了密码的 PDF 会请你输入密码；扫描版 PDF 只有图片，能看，但不能选字、搜索、朗读
+- **EPUB**：按书自带的目录分章，排版、字号、主题、搜索、划线笔记、朗读、繁简转换都和 TXT 一样；只显示文字，图片显示成“［插图］”。从 TXT 转来、目录不可用的 EPUB 会按 TXT 的方式自动识别章节。有版权保护（DRM）的书打不开（比如 Apple Books 商店、Kindle 买的书）
+- **从“图书”App 导入**（macOS）：书架上点「从“图书”App 导入」，列出“图书”App 里的 EPUB 和 PDF，勾选后加到书架。书不复制，直接打开“图书”App 里的文件；第一次系统会问是否允许访问其他 App 的数据，点“允许”。商店买的书有版权保护，会标出来、不能选
 - **书架**：自动记住每本书读到哪里，换章立即保存；下次启动自动打开上次的书
 - 目录（可按章节号筛选）、全书搜索（结果高亮，点击跳转）
 - 字号 / 行距 / 段距 / 版面宽度 / 首行缩进；白纸、羊皮纸、护眼绿、夜间四种背景
@@ -35,7 +37,7 @@ Windows `%APPDATA%\novel-reader\data\library.json`，Linux `~/.local/share/novel
 
 ## 从源码运行
 
-需要 Rust 1.88 以上（edition 2024）。
+需要 Rust 1.89 以上（edition 2024）。
 
 ```sh
 ./scripts/fetch-pdfium.sh mac-univ pdfium   # 第一次：下载 PDF 组件到 pdfium/（Windows 用 win-x64，Linux 用 linux-x64）
@@ -61,6 +63,7 @@ python3 assets/make_icon.py      # 重新生成图标（需要 Pillow）
 - 中文界面字体靠 eframe 0.37 自带的 `system_fonts`（fontique）系统字体回退，不打包任何字体
 - 存档先写临时文件再改名，强制退出也不会丢进度或损坏存档
 - PDF：用 [PDFium](https://pdfium.googlesource.com/pdfium/)（[pdfium-render](https://github.com/ajrcarey/pdfium-render) + [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 预编译库，运行时加载）。每页当成一“章”、整页文字当成一“段”装进和 TXT 一样的结构，所以目录、搜索、划线、朗读都复用同一套逻辑；页文字和 PDFium 的字符序号一一对应，划线直接按字符框画。页面图片在后台线程按需渲染，只保留屏幕附近几页
+- EPUB：解压（或直接读 Apple Books 那种解压好的文件夹），按阅读顺序把每个网页转成“每段一行”的文字，按 EPUB 3 目录页或 EPUB 2 的 toc.ncx 分章（支持一个文件里有多章的锚点），然后和 TXT 走同一套净化、繁简、排版。XHTML 用自己写的宽松分词器解析，不认识的实体、没闭合的标签都不会报错。目录几乎没用（一大半正文挤在一章里）时，保留原文换行按 TXT 处理
 - 朗读：本章按句切分；后台线程预合成后两句，按顺序交给 rodio 播放，界面只收“正在读第几句”的事件。各家声音统一成“一句文字 → 一段音频”，系统声音也是先合成成 WAV 再播（macOS `say`、Windows `System.Speech`、Linux `espeak-ng`），所以高亮、跳句、定时对所有声音都一样
 
 ## 许可证

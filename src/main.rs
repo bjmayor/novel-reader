@@ -2,11 +2,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod apple_books;
 mod book;
 mod clean;
 mod fonts;
 mod notes;
 mod state;
+mod epub;
 mod pdf;
 mod tts;
 

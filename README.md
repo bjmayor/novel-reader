@@ -6,7 +6,7 @@ Rust + egui/eframe 0.37 写的桌面应用，支持 macOS / Windows / Linux。
 
 ## 下载
 
-到 [Releases](https://github.com/bjmayor/novel-reader/releases) 下载对应系统的安装包。应用没有付费开发者签名，第一次打开的方法见发布页说明。
+到 [Releases](https://github.com/bjmayor/novel-reader/releases) 下载对应系统的安装包。macOS 版已签名并经苹果公证，可以直接打开；Windows / Linux 第一次打开的方法见发布页说明。
 
 ## 功能
 
@@ -48,7 +48,7 @@ cargo test
 打包：
 
 ```sh
-./scripts/package-macos.sh       # macOS 通用版 .app + .dmg（输出到 dist/）
+./scripts/package-macos.sh       # macOS 通用版 .app + .dmg（输出到 dist/）；钥匙串里有 Developer ID 证书就签名，设置 NOTARY_KEY 等就公证（见脚本开头）
 python3 assets/make_icon.py      # 重新生成图标（需要 Pillow）
 ```
 

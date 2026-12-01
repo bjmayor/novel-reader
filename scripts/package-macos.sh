@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # 打包 macOS 通用版（Apple 芯片 + Intel）：dist/小说阅读器.app 和 dist/novel-reader-<版本>-macos-universal.dmg
 # 本机和 GitHub Actions 都用这个脚本。需要：rustup target add aarch64-apple-darwin x86_64-apple-darwin
+#
+# 签名：钥匙串里有 “Developer ID Application” 证书就用它签（也可以用 SIGN_IDENTITY 指定），
+#       没有就只做 ad-hoc 签名（别人下载后要手动“仍要打开”）。
+# 公证：设置了 NOTARY_KEY（App Store Connect API 私钥 .p8 的路径）、NOTARY_KEY_ID、NOTARY_ISSUER
+#       就提交苹果公证并把结果钉进 dmg 和 app；NOTARIZE=0 可以跳过。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -58,13 +63,42 @@ cp "$PDFIUM/libpdfium.dylib" "$APP/Contents/Frameworks/"
 cp -R "$PDFIUM/PDFium-licenses" "$APP/Contents/Resources/"
 rm -rf "$PDFIUM"
 
-# 没有开发者证书：只做 ad-hoc 签名（Apple 芯片要求至少有签名）
-codesign --force --deep --sign - "$APP"
+DMG="$DIST/novel-reader-$VERSION-macos-universal.dmg"
+IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)}"
+
+if [ -n "$IDENTITY" ]; then
+  echo "签名：$IDENTITY"
+  # 先签里面的库，再签整个 app；开启强化运行时（公证要求），PDFium 和 app 同一个团队签名，所以能加载
+  codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Frameworks/libpdfium.dylib"
+  codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP"
+  codesign --verify --strict --deep "$APP"
+else
+  echo "没有 Developer ID 证书：只做 ad-hoc 签名"
+  # Apple 芯片要求至少有签名
+  codesign --force --deep --sign - "$APP"
+fi
 
 # DMG：带一个“应用程序”快捷方式，打开后拖进去即可
 STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO \
-  "$DIST/novel-reader-$VERSION-macos-universal.dmg" >/dev/null
-echo "✅ $DIST/novel-reader-$VERSION-macos-universal.dmg"
+hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+rm -rf "$STAGE"
+
+if [ -n "$IDENTITY" ]; then
+  codesign --force --timestamp --sign "$IDENTITY" "$DMG"
+  if [ -n "${NOTARY_KEY:-}" ] && [ "${NOTARIZE:-1}" != 0 ]; then
+    echo "提交苹果公证（通常几分钟）…"
+    xcrun notarytool submit "$DMG" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait --timeout 30m \
+      | tee "$DIST/notary.log"
+    grep -q "status: Accepted" "$DIST/notary.log" || { echo "❌ 公证没通过，详情见 $DIST/notary.log"; exit 1; }
+    # 公证结果钉进 dmg 和 dist 里的 app（离线也能通过检查）
+    xcrun stapler staple "$DMG"
+    xcrun stapler staple "$APP"
+    spctl --assess --type open --context context:primary-signature -v "$DMG"
+    spctl --assess --type execute -v "$APP"
+  else
+    echo "（没有设置 NOTARY_KEY，跳过公证）"
+  fi
+fi
+echo "✅ $DMG"

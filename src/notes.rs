@@ -275,7 +275,8 @@ pub fn segments<T: Copy + PartialEq>(text: &str, layers: &[(Range<usize>, T)]) -
 
 pub fn export_markdown(title: &str, book: &Book, list: &[Highlight]) -> String {
     fn entry(out: &mut String, h: &Highlight) {
-        for line in h.anchor.quote.lines() {
+        // PDF 的摘录带排版空格，去掉（TXT 里汉字之间本来就没有空格，不受影响）
+        for line in crate::pdf::tidy(&h.anchor.quote).lines() {
             out.push_str("> ");
             out.push_str(line);
             out.push('\n');

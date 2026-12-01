@@ -14,7 +14,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            pdfium: linux-x64
+          - os: macos-latest
+            pdfium: mac-univ
+          - os: windows-latest
+            pdfium: win-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -27,5 +33,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libasound2-dev
+      - name: PDF 组件（PDF 测试要用）
+        shell: bash
+        run: ./scripts/fetch-pdfium.sh ${{ matrix.pdfium }} pdfium
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test

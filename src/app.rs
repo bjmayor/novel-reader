@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::book::{Book, Encoding, Hit, LoadOptions, MAX_HITS};
+use crate::pdf::{self, OpenError};
 use crate::clean::ZhConvert;
 use crate::fonts::{self, FontOption, READER_FAMILY};
 use crate::notes::{self, Anchor, HlColor, TextPos};
@@ -19,6 +20,9 @@ use crate::state::{self, Saved, Settings, Theme};
 use crate::tts::engine::{Cmd, Event, Narrator};
 use crate::tts::providers::Voice;
 use crate::tts::{self, Source, TtsConfig, TtsError};
+
+mod pdf_view;
+use pdf_view::{Jump, PdfView};
 
 const APP_TITLE: &str = "小说阅读器";
 
@@ -33,14 +37,27 @@ enum View {
 enum Target {
     Top,
     Bottom,
+    /// TXT：本章内像素；PDF：页内比例
     Offset(f32),
     Para(usize),
+    /// 某段某字（TXT 跳到那段，PDF 跳到那个字）
+    Pos(TextPos),
 }
+
+/// 打开结果：PDF 还带着文档本身，交给渲染线程。
+type Opened = (Book, Option<(pdf::Info, pdfium_render::prelude::PdfDocument<'static>)>);
 
 struct Loading {
     path: PathBuf,
     opts: LoadOptions,
-    rx: Receiver<Result<Book, String>>,
+    rx: Receiver<Result<Opened, OpenError>>,
+}
+
+/// 加密 PDF 等密码。
+struct PasswordAsk {
+    path: PathBuf,
+    text: String,
+    wrong: bool,
 }
 
 /// 选区工具条 / 点击划线后的菜单（屏幕坐标）。
@@ -113,8 +130,10 @@ pub struct ReaderApp {
     loading: Option<Loading>,
     error: Option<String>,
 
-    // 当前章
+    // 当前章（PDF：当前页）
     chapter: usize,
+    pdf: Option<PdfView>,
+    ask_password: Option<PasswordAsk>,
     paras: Vec<Range<usize>>,
     pending_scroll: Option<f32>,
     jump_to_para: Option<usize>,
@@ -159,6 +178,8 @@ pub struct ReaderApp {
     notes_book: Option<String>,
     /// (按下处, 当前处)，未排序
     sel: Option<(TextPos, TextPos)>,
+    /// 选区在哪一章（PDF 连续滚动时不一定是当前页）
+    sel_chapter: usize,
     selecting: bool,
     menu: Option<Menu>,
     note_edit: Option<NoteEdit>,
@@ -220,6 +241,8 @@ impl ReaderApp {
             loading: None,
             error: None,
             chapter: 0,
+            pdf: None,
+            ask_password: None,
             paras: Vec::new(),
             pending_scroll: None,
             jump_to_para: None,
@@ -249,6 +272,7 @@ impl ReaderApp {
             notes: notes::NoteFile::default(),
             notes_book: None,
             sel: None,
+            sel_chapter: 0,
             selecting: false,
             menu: None,
             note_edit: None,
@@ -309,12 +333,21 @@ impl ReaderApp {
     }
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf, encoding: Option<Encoding>) {
+        self.open_with(ctx, path, encoding, None);
+    }
+
+    fn open_with(&mut self, ctx: &egui::Context, path: PathBuf, encoding: Option<Encoding>, password: Option<String>) {
         let opts = self.load_options(&path, encoding);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let (p, o) = (path.clone(), opts.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(Book::open(&p, &o));
+            let r = if is_pdf(&p) {
+                pdf::open(&p, password.as_deref()).map(|o| (o.book, Some((o.info, o.doc))))
+            } else {
+                Book::open(&p, &o).map(|b| (b, None)).map_err(OpenError::Other)
+            };
+            let _ = tx.send(r);
             ctx.request_repaint();
         });
         self.loading = Some(Loading { path, opts, rx });
@@ -326,7 +359,7 @@ impl ReaderApp {
         }
     }
 
-    fn install_book(&mut self, book: Book, opts: LoadOptions) {
+    fn install_book(&mut self, ctx: &egui::Context, (book, pdf): Opened, opts: LoadOptions) {
         let rec = self.saved.touch(&book.path, &book.title);
         rec.encoding = opts.encoding;
         self.loaded_opts = Some(opts);
@@ -336,6 +369,10 @@ impl ReaderApp {
         } else {
             (0, 0.0)
         };
+        // PDF 进度存的是页内比例；旧记录或 TXT 改成 PDF 时可能超出范围
+        let scroll = if book.pdf { scroll.clamp(0.0, 1.0) } else { scroll };
+        self.pdf = pdf.map(|(info, doc)| PdfView::new(ctx, info, doc));
+        self.paras.clear();
         self.book = Some(book);
         self.view = View::Read;
         self.hits.clear();
@@ -391,20 +428,31 @@ impl ReaderApp {
 
     fn selected_text(&self) -> Option<String> {
         let (a, b) = self.sel_range()?;
-        notes::text_between(self.book.as_ref()?, &self.paras, a, b)
+        let book = self.book.as_ref()?;
+        notes::text_between(book, &book.paragraphs(self.sel_chapter), a, b)
+    }
+
+    /// 复制用：PDF 去掉排版空格。
+    fn copy_text(&self) -> Option<String> {
+        let t = self.selected_text()?;
+        Some(if self.is_pdf() { pdf::tidy(&t) } else { t })
+    }
+
+    fn is_pdf(&self) -> bool {
+        self.book.as_ref().is_some_and(|b| b.pdf)
     }
 
     /// 把当前选区划线；返回新划线 id。
     fn add_highlight(&mut self, color: HlColor) -> Option<u64> {
         let (start, end) = self.sel_range()?;
         let book = self.book.as_ref()?;
-        let paras = &self.paras;
-        let anchor = Anchor { chapter: self.chapter, start, end, quote: String::new() };
+        let paras = book.paragraphs(self.sel_chapter);
+        let anchor = Anchor { chapter: self.sel_chapter, start, end, quote: String::new() };
         let id = notes::add(
             &mut self.notes.highlights,
             anchor,
             color,
-            |s, e| notes::text_between(book, paras, s, e).unwrap_or_default(),
+            |s, e| notes::text_between(book, &paras, s, e).unwrap_or_default(),
             state::now(),
         );
         self.last_color = color;
@@ -431,13 +479,26 @@ impl ReaderApp {
     /// 从某章某处开始读；`from` 为 None 时从章节标题读起。
     fn start_aloud(&mut self, ctx: &egui::Context, chapter: usize, from: Option<TextPos>) {
         let Some(book) = &self.book else { return };
-        let Some(ch) = book.chapters.get(chapter) else { return };
-        let paras = book.paragraphs(chapter);
-        let texts: Vec<&str> = paras.iter().map(|r| &book.text[r.clone()]).collect();
-        let sentences = tts::split(&ch.title, &texts);
+        // PDF 不读“第 N 页”；没有文字的页（插图、扫描页）跳过
+        let (mut chapter, mut from) = (chapter, from);
+        let sentences = loop {
+            let Some(ch) = book.chapters.get(chapter) else { break Vec::new() };
+            let paras = book.paragraphs(chapter);
+            let texts: Vec<&str> = paras.iter().map(|r| &book.text[r.clone()]).collect();
+            let s = tts::split(if book.pdf { "" } else { &ch.title }, &texts);
+            if !s.is_empty() || !book.pdf {
+                break s;
+            }
+            chapter += 1;
+            from = None;
+        };
         if sentences.is_empty() {
+            if self.pdf.as_ref().is_some_and(|v| !v.info.has_text) {
+                self.error = Some("这个 PDF 是扫描的图片，里面没有文字，所以不能朗读。".into());
+            }
             return;
         }
+        let pdf = book.pdf;
         let start = from.map_or(0, |p| {
             sentences
                 .iter()
@@ -449,7 +510,7 @@ impl ReaderApp {
         self.trial_id = None;
         let cfg = self.tts_cfg.clone();
         self.tts_sent = cfg.clone();
-        let texts = sentences.iter().map(|s| s.text.clone()).collect();
+        let texts = sentences.iter().map(|s| if pdf { pdf::tidy(&s.text) } else { s.text.clone() }).collect();
         self.narrator(ctx).send(Cmd::Load { id, texts, start, cfg });
         self.aloud = Some(Aloud { id, chapter, sentences, cur: start, status: AloudStatus::Waiting, notice: None });
         self.aloud_follow = true;
@@ -469,6 +530,11 @@ impl ReaderApp {
     /// 播放 / 暂停；还没开始读时从屏幕顶上那段开始。
     fn toggle_aloud(&mut self, ctx: &egui::Context) {
         let Some(a) = &mut self.aloud else {
+            if let (Some(view), Some(book)) = (&self.pdf, &self.book) {
+                let (page, from) = view.reading_start(book);
+                self.start_aloud(ctx, page, from);
+                return;
+            }
             let from = (self.scroll_y > 5.0).then_some(TextPos { para: self.first_visible, ch: 0 });
             self.start_aloud(ctx, self.chapter, from);
             return;
@@ -549,8 +615,8 @@ impl ReaderApp {
             if self.sleep == Sleep::ChapterEnd || a.chapter + 1 >= total {
                 self.sleep = Sleep::Off;
             } else {
-                // 读完这章：接着读下一章；正在看这一章的话页面也跟过去
-                if self.chapter == a.chapter {
+                // 读完这章：接着读下一章；正在看这一章的话页面也跟过去（PDF 连续滚动，由朗读跟随处理）
+                if self.chapter == a.chapter && !self.is_pdf() {
                     self.go_to(a.chapter + 1, Target::Top);
                 }
                 self.start_aloud(ctx, a.chapter + 1, None);
@@ -657,17 +723,32 @@ impl ReaderApp {
         let chapter = chapter.min(book.chapters.len().saturating_sub(1));
         if chapter != self.chapter || self.paras.is_empty() {
             self.paras = book.paragraphs(chapter);
-            self.content_h = 0.0;
+            if !book.pdf {
+                self.content_h = 0.0;
+            }
             self.sel = None;
             self.menu = None;
         }
         self.chapter = chapter;
+        if let Some(view) = &mut self.pdf {
+            view.jump = Some((
+                chapter,
+                match target {
+                    Target::Top | Target::Para(_) => Jump::Frac(0.0),
+                    Target::Bottom => Jump::Bottom,
+                    Target::Offset(f) => Jump::Frac(f),
+                    Target::Pos(p) => Jump::Char(p.ch),
+                },
+            ));
+            self.toc_scroll_pending = true;
+            return;
+        }
         self.jump_to_para = None;
         self.pending_scroll = match target {
             Target::Top => Some(0.0),
             Target::Bottom => Some(f32::MAX / 4.0), // ScrollArea 会自动截到最底
             Target::Offset(y) => Some(y),
-            Target::Para(i) => {
+            Target::Para(i) | Target::Pos(TextPos { para: i, .. }) => {
                 self.jump_to_para = Some(i);
                 None
             }
@@ -693,6 +774,11 @@ impl ReaderApp {
     /// 翻一屏；到本章末尾/开头时自动进入下一章/上一章。
     fn page(&mut self, dir: f32) {
         let max = (self.content_h - self.viewport_h).max(0.0);
+        if self.is_pdf() {
+            let step = (self.viewport_h - 48.0).max(40.0);
+            self.pending_scroll = Some((self.scroll_y + dir * step).clamp(0.0, max));
+            return;
+        }
         let step = (self.viewport_h - self.line_height() * 1.5).max(self.line_height());
         if dir > 0.0 && self.scroll_y >= max - 2.0 {
             self.next_chapter();
@@ -722,6 +808,14 @@ impl ReaderApp {
     }
 
     fn jump_to_hit(&mut self, pos: usize, chapter: usize) {
+        if let Some(book) = &self.book
+            && book.pdf
+        {
+            let start = book.chapters[chapter].body.start;
+            let ch = book.text[start..pos.max(start)].chars().count();
+            self.go_to(chapter, Target::Pos(TextPos { para: 0, ch }));
+            return;
+        }
         self.go_to(chapter, Target::Top);
         if let Some(i) = self.paras.iter().position(|r| r.contains(&pos)) {
             self.go_to(chapter, Target::Para(i));
@@ -731,16 +825,24 @@ impl ReaderApp {
     /// 把当前进度写进书架记录。
     fn sync_progress(&mut self) {
         let Some(book) = &self.book else { return };
-        let within = if self.content_h > 0.0 {
-            (self.scroll_y + self.viewport_h * 0.5) / self.content_h
-        } else {
-            0.0
+        // PDF：记屏幕顶部在哪页、页内比例（和缩放无关）
+        let (chapter, scroll, within) = match &self.pdf {
+            Some(v) if v.last_scale_known() => (v.top.0, v.top.1, v.top.1),
+            Some(_) => return, // 还没排过版，别把进度覆盖成第 1 页
+            None => {
+                let within = if self.content_h > 0.0 {
+                    (self.scroll_y + self.viewport_h * 0.5) / self.content_h
+                } else {
+                    0.0
+                };
+                (self.chapter, self.scroll_y, within)
+            }
         };
-        let progress = book.progress(self.chapter, within);
+        let progress = book.progress(chapter, within);
         let title = book.chapters.get(self.chapter).map(|c| c.title.clone());
         if let Some(rec) = self.saved.record_mut(&book.path) {
-            rec.chapter = self.chapter;
-            rec.scroll = self.scroll_y;
+            rec.chapter = chapter;
+            rec.scroll = scroll;
             rec.progress = progress;
             if let Some(t) = title {
                 rec.chapter_title = t;
@@ -791,12 +893,17 @@ impl ReaderApp {
 
         if let Some(loading) = &self.loading {
             match loading.rx.try_recv() {
-                Ok(Ok(book)) => {
+                Ok(Ok(opened)) => {
                     let opts = loading.opts.clone();
                     self.loading = None;
-                    self.install_book(book, opts);
+                    self.install_book(ctx, opened, opts);
                 }
-                Ok(Err(e)) => {
+                Ok(Err(OpenError::Password { wrong })) => {
+                    let path = loading.path.clone();
+                    self.loading = None;
+                    self.ask_password = Some(PasswordAsk { path, text: String::new(), wrong });
+                }
+                Ok(Err(OpenError::Other(e))) => {
                     self.error = Some(format!("打不开 “{}”\n\n{e}", file_name(&loading.path)));
                     // 重新处理当前这本书失败时，别反复重试
                     if self.book.as_ref().is_some_and(|b| b.path == loading.path) {
@@ -814,7 +921,7 @@ impl ReaderApp {
 
         // 净化 / 断行 / 繁简设置变了：用新选项重新处理当前这本书（位置会保留）
         if self.loading.is_none()
-            && let Some(path) = self.book.as_ref().map(|b| b.path.clone())
+            && let Some(path) = self.book.as_ref().filter(|b| !b.pdf).map(|b| b.path.clone())
             && self.loaded_opts.as_ref() != Some(&self.load_options(&path, None))
         {
             self.sync_progress();
@@ -887,11 +994,20 @@ impl ReaderApp {
         if open {
             self.pick_and_open(ctx);
         }
+        let pdf_open = self.is_pdf() && self.view == View::Read;
         if bigger {
-            self.saved.settings.font_size = (self.saved.settings.font_size + 1.0).min(48.0);
+            if pdf_open {
+                self.saved.settings.pdf_zoom = pdf_view::zoom_step(self.saved.settings.pdf_zoom, 1);
+            } else {
+                self.saved.settings.font_size = (self.saved.settings.font_size + 1.0).min(48.0);
+            }
         }
         if smaller {
-            self.saved.settings.font_size = (self.saved.settings.font_size - 1.0).max(12.0);
+            if pdf_open {
+                self.saved.settings.pdf_zoom = pdf_view::zoom_step(self.saved.settings.pdf_zoom, -1);
+            } else {
+                self.saved.settings.font_size = (self.saved.settings.font_size - 1.0).max(12.0);
+            }
         }
         if full {
             self.set_fullscreen(ctx, !self.fullscreen);
@@ -920,7 +1036,7 @@ impl ReaderApp {
         // Ctrl/⌘+C 在 egui 里是 Copy 事件，不是按键
         if self.sel.is_some()
             && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
-            && let Some(t) = self.selected_text()
+            && let Some(t) = self.copy_text()
         {
             ctx.copy_text(t);
         }
@@ -993,7 +1109,7 @@ impl ReaderApp {
                     self.sync_progress();
                     self.view = View::Shelf;
                 }
-                if ui.button("📂 打开…").on_hover_text("打开一本 TXT 小说（Ctrl/⌘+O）").clicked() {
+                if ui.button("📂 打开…").on_hover_text("打开 TXT 小说或 PDF（Ctrl/⌘+O）").clicked() {
                     self.pick_and_open(&ctx);
                 }
                 if self.book.is_some() && self.view == View::Shelf && ui.button("📖 回到阅读").clicked() {
@@ -1105,7 +1221,12 @@ impl ReaderApp {
         let failed = matches!(a.status, AloudStatus::Failed(_));
         let paused = matches!(a.status, AloudStatus::Paused | AloudStatus::Failed(_));
         let notice = a.notice.clone();
-        let other_chapter = chapter != self.chapter;
+        let other_chapter = match &self.pdf {
+            Some(v) => !v.visible.contains(&chapter),
+            None => chapter != self.chapter,
+        };
+        let sentence_at = a.sentences.get(cur).map(|s| TextPos { para: s.para, ch: s.start });
+        let chapter_word = if self.pdf.is_some() { "本页" } else { "本章" };
         let chapter_title = self.book.as_ref().and_then(|b| b.chapters.get(chapter)).map(|c| c.title.clone()).unwrap_or_default();
         let src = self.tts_cfg.source;
         let voice = self.tts_cfg.get(src).filled(src).voice;
@@ -1160,7 +1281,7 @@ impl ReaderApp {
                     });
                 let sleep_text = match sleep {
                     Sleep::Off => "定时关闭".to_string(),
-                    Sleep::ChapterEnd => "读完本章停".to_string(),
+                    Sleep::ChapterEnd => format!("读完{chapter_word}停"),
                     Sleep::At(t) => {
                         let m = t.saturating_duration_since(Instant::now()).as_secs().div_ceil(60);
                         format!("{m} 分钟后停")
@@ -1175,7 +1296,7 @@ impl ReaderApp {
                             sleep = Sleep::At(Instant::now() + Duration::from_secs(m * 60));
                         }
                     }
-                    if ui.selectable_label(sleep == Sleep::ChapterEnd, "读完本章").clicked() {
+                    if ui.selectable_label(sleep == Sleep::ChapterEnd, format!("读完{chapter_word}")).clicked() {
                         sleep = Sleep::ChapterEnd;
                     }
                 });
@@ -1227,7 +1348,10 @@ impl ReaderApp {
             Some(Act::Toggle) => self.toggle_aloud(&ctx),
             Some(Act::Stop) => self.stop_aloud(),
             Some(Act::Back) => {
-                self.go_to(chapter, Target::Top);
+                match sentence_at.filter(|p| self.pdf.is_some() && p.para != tts::TITLE) {
+                    Some(p) => self.go_to(chapter, Target::Pos(p)),
+                    None => self.go_to(chapter, Target::Top),
+                }
                 self.aloud_follow = true;
             }
             Some(Act::Settings) => self.show_tts_settings = true,
@@ -1242,6 +1366,16 @@ impl ReaderApp {
 
     fn toc_panel(&mut self, ui: &mut egui::Ui) {
         let Some(book) = &self.book else { return };
+        // 目录条目：(标题, 跳到第几章/页)。PDF 有书签就用书签，否则列出每一页
+        let outline = self.pdf.as_ref().map(|v| &v.info.outline).filter(|o| !o.is_empty());
+        let entries: Vec<(String, usize)> = match outline {
+            Some(o) => o.iter().map(|e| (format!("{}{}", "　".repeat(e.level.min(6)), e.title), e.page)).collect(),
+            None => book.chapters.iter().enumerate().map(|(i, c)| (c.title.clone(), i)).collect(),
+        };
+        // 当前位置：最后一个不晚于当前章/页的条目
+        let current = entries.iter().rposition(|(_, c)| *c <= self.chapter).unwrap_or(0);
+        let unit = if book.pdf { "页" } else { "章" };
+        let total = book.chapters.len();
         let mut jump = None;
         egui::Panel::left("toc")
             .resizable(true)
@@ -1251,40 +1385,38 @@ impl ReaderApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.heading("目录");
-                    ui.label(RichText::new(format!("共 {} 章", book.chapters.len())).weak());
+                    ui.label(RichText::new(format!("共 {total} {unit}")).weak());
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.toc_filter)
-                        .hint_text("输入章节号或标题筛选")
+                        .hint_text(if book.pdf { "输入页码或标题筛选" } else { "输入章节号或标题筛选" })
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.0);
 
                 let filter = self.toc_filter.trim();
                 let items: Vec<usize> = if filter.is_empty() {
-                    (0..book.chapters.len()).collect()
+                    (0..entries.len()).collect()
                 } else {
-                    (0..book.chapters.len())
-                        .filter(|&i| book.chapters[i].title.contains(filter))
-                        .collect()
+                    (0..entries.len()).filter(|&i| entries[i].0.contains(filter)).collect()
                 };
                 let row_h = ui.spacing().interact_size.y;
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
                 if self.toc_scroll_pending && filter.is_empty() {
                     let step = row_h + ui.spacing().item_spacing.y;
-                    area = area.vertical_scroll_offset((self.chapter as f32 * step - 200.0).max(0.0));
+                    area = area.vertical_scroll_offset((current as f32 * step - 200.0).max(0.0));
                     self.toc_scroll_pending = false;
                 }
                 area.show_rows(ui, row_h, items.len(), |ui, range| {
                     for &i in &items[range] {
                         let r = ui.add_sized(
                             [ui.available_width(), row_h],
-                            Button::selectable(i == self.chapter, &book.chapters[i].title)
+                            Button::selectable(i == current, &entries[i].0)
                                 .truncate()
                                 .right_text(""),
                         );
                         if r.clicked() {
-                            jump = Some(i);
+                            jump = Some(entries[i].1);
                         }
                     }
                 });
@@ -1443,7 +1575,7 @@ impl ReaderApp {
                                 if h.anchor.quote.chars().count() > 90 {
                                     quote.push('…');
                                 }
-                                ui.label(quote.replace('\n', " "));
+                                ui.label(if book.pdf { pdf::tidy(&quote) } else { quote.replace('\n', " ") });
                                 if !h.note.trim().is_empty() {
                                     ui.label(RichText::new(format!("📝 {}", h.note.trim())).strong());
                                 }
@@ -1471,7 +1603,7 @@ impl ReaderApp {
                                 );
                             }
                             if r.clicked() {
-                                jump = Some((h.anchor.chapter, h.anchor.start.para));
+                                jump = Some((h.anchor.chapter, h.anchor.start));
                             }
                         }
                         ui.separator();
@@ -1483,7 +1615,7 @@ impl ReaderApp {
             self.save_notes();
         }
         if let Some((c, p)) = jump {
-            self.go_to(c, Target::Para(p));
+            self.go_to(c, Target::Pos(p));
         }
         if export && let Some(book) = &self.book {
             let md = notes::export_markdown(&book.title, book, &self.notes.highlights);
@@ -1500,6 +1632,10 @@ impl ReaderApp {
     }
 
     fn reading(&mut self, ui: &mut egui::Ui) {
+        if self.pdf.is_some() {
+            self.pdf_reading(ui);
+            return;
+        }
         let Some(book) = &self.book else { return };
         let settings = &self.saved.settings;
         let theme = settings.theme;
@@ -1516,6 +1652,7 @@ impl ReaderApp {
         let sel_bg = if dark { Color32::from_rgb(0x3A, 0x5A, 0x80) } else { Color32::from_rgb(0xB3, 0xD4, 0xFC) };
         let sel = self.sel_range();
         let mut sel_update: Option<Option<(TextPos, TextPos)>> = None;
+        let mut sel_chapter: Option<usize> = None;
         let mut selecting_update: Option<bool> = None;
         let mut menu_update: Option<Option<Menu>> = None;
         let mut autoscroll: Option<f32> = None;
@@ -1658,6 +1795,7 @@ impl ReaderApp {
                                 if resp.drag_started() {
                                     if let Some(p) = ui.input(|i| i.pointer.press_origin()).and_then(at) {
                                         sel_update = Some(Some((p, p)));
+                                        sel_chapter = Some(self.chapter);
                                         selecting_update = Some(true);
                                         menu_update = Some(None);
                                     }
@@ -1750,6 +1888,9 @@ impl ReaderApp {
         if let Some(s) = sel_update {
             self.sel = s;
         }
+        if let Some(c) = sel_chapter {
+            self.sel_chapter = c;
+        }
         if let Some(s) = selecting_update {
             self.selecting = s;
         }
@@ -1804,12 +1945,12 @@ impl ReaderApp {
                         ui.add_space(28.0);
                         ui.heading(RichText::new("我的书架").size(26.0));
                         ui.add_space(14.0);
-                        let open = Button::new(RichText::new("📂  打开 TXT 小说…").size(18.0))
+                        let open = Button::new(RichText::new("📂  打开 TXT / PDF…").size(18.0))
                             .min_size([240.0, 46.0].into());
                         if ui.add(open).clicked() {
                             self.pick_and_open(&ctx);
                         }
-                        ui.label(RichText::new("也可以直接把 .txt 文件拖进这个窗口").weak());
+                        ui.label(RichText::new("也可以直接把 .txt 或 .pdf 文件拖进这个窗口").weak());
                         ui.add_space(20.0);
 
                         if self.saved.books.is_empty() {
@@ -1896,6 +2037,7 @@ impl ReaderApp {
         self.saved.books.retain(|b| b.path != path);
         if self.book.as_ref().is_some_and(|b| b.path == path) {
             self.book = None;
+            self.pdf = None;
             self.notes = notes::NoteFile::default();
             self.notes_book = None;
         }
@@ -1914,9 +2056,33 @@ impl ReaderApp {
             .anchor(egui::Align2::RIGHT_TOP, [-12.0, 48.0])
             .show(ctx, |ui| {
                 let s = &mut self.saved.settings;
+                let pdf = self.book.as_ref().is_some_and(|b| b.pdf) && self.view == View::Read;
+                if pdf {
+                    ui.label(RichText::new("正在看 PDF：字号、字体、净化等只对 TXT 小说有效，所以是灰的。").weak());
+                    ui.add_space(4.0);
+                }
                 egui::Grid::new("settings").num_columns(2).spacing([16.0, 12.0]).show(ui, |ui| {
+                    if pdf {
+                        ui.label("PDF 缩放");
+                        ui.horizontal(|ui| {
+                            if ui.button("－").clicked() {
+                                s.pdf_zoom = pdf_view::zoom_step(s.pdf_zoom, -1);
+                            }
+                            ui.label(format!("{:.0}%", s.pdf_zoom * 100.0));
+                            if ui.button("＋").clicked() {
+                                s.pdf_zoom = pdf_view::zoom_step(s.pdf_zoom, 1);
+                            }
+                            if ui.button("适合宽度").clicked() {
+                                s.pdf_zoom = 1.0;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("PDF 夜间");
+                        ui.add_enabled(s.theme.dark(), egui::Checkbox::new(&mut s.pdf_invert, "夜间背景下反色显示（白纸变黑）"));
+                        ui.end_row();
+                    }
                     ui.label("字号");
-                    ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!pdf, |ui| ui.horizontal(|ui| {
                         if ui.button("A-").clicked() {
                             s.font_size = (s.font_size - 1.0).max(12.0);
                         }
@@ -1924,23 +2090,23 @@ impl ReaderApp {
                         if ui.button("A+").clicked() {
                             s.font_size = (s.font_size + 1.0).min(48.0);
                         }
-                    });
+                    }));
                     ui.end_row();
 
                     ui.label("行距");
-                    ui.add(egui::Slider::new(&mut s.line_spacing, 1.2..=3.0).step_by(0.1));
+                    ui.add_enabled(!pdf, egui::Slider::new(&mut s.line_spacing, 1.2..=3.0).step_by(0.1));
                     ui.end_row();
 
                     ui.label("段落间距");
-                    ui.add(egui::Slider::new(&mut s.para_spacing, 0.0..=2.0).step_by(0.1));
+                    ui.add_enabled(!pdf, egui::Slider::new(&mut s.para_spacing, 0.0..=2.0).step_by(0.1));
                     ui.end_row();
 
                     ui.label("版面宽度");
-                    ui.add(egui::Slider::new(&mut s.max_width, 480.0..=1600.0).step_by(20.0).suffix(" px"));
+                    ui.add_enabled(!pdf, egui::Slider::new(&mut s.max_width, 480.0..=1600.0).step_by(20.0).suffix(" px"));
                     ui.end_row();
 
                     ui.label("段首缩进");
-                    ui.checkbox(&mut s.indent, "每段开头空两格");
+                    ui.add_enabled(!pdf, egui::Checkbox::new(&mut s.indent, "每段开头空两格"));
                     ui.end_row();
 
                     ui.label("背景");
@@ -1961,7 +2127,7 @@ impl ReaderApp {
                     ui.end_row();
 
                     ui.label("字体");
-                    ui.vertical(|ui| {
+                    ui.add_enabled_ui(!pdf, |ui| ui.vertical(|ui| {
                         let current = match s.font.as_deref() {
                             None => "跟随系统".to_string(),
                             Some(k) if k.starts_with("file:") => {
@@ -1995,10 +2161,10 @@ impl ReaderApp {
                         if ui.button("使用字体文件…").on_hover_text("支持 .ttf / .otf / .ttc").clicked() {
                             pick_font = true;
                         }
-                    });
+                    }));
                     ui.end_row();
 
-                    if let Some(book) = &self.book {
+                    if let Some(book) = self.book.as_ref().filter(|b| !b.pdf) {
                         ui.label("文字编码");
                         ui.vertical(|ui| {
                             let mut chosen = book.encoding;
@@ -2019,7 +2185,7 @@ impl ReaderApp {
                     }
 
                     ui.label("净化正文");
-                    ui.vertical(|ui| {
+                    ui.add_enabled_ui(!pdf, |ui| ui.vertical(|ui| {
                         ui.checkbox(&mut s.purify, "隐藏网站广告、求票，去掉重复贴了两遍的段落");
                         if s.purify {
                             ui.collapsing("自定义屏蔽词", |ui| {
@@ -2041,22 +2207,24 @@ impl ReaderApp {
                                 }
                             });
                         }
-                    });
+                    }));
                     ui.end_row();
 
                     ui.label("合并断行");
-                    ui.checkbox(&mut s.reflow, "修复按固定字数硬换行的文件（自动检测）");
+                    ui.add_enabled(!pdf, egui::Checkbox::new(&mut s.reflow, "修复按固定字数硬换行的文件（自动检测）"));
                     ui.end_row();
 
                     ui.label("繁简转换");
-                    egui::ComboBox::from_id_salt("zhconvert")
-                        .selected_text(s.convert.label())
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for c in ZhConvert::ALL {
-                                ui.selectable_value(&mut s.convert, c, c.label());
-                            }
-                        });
+                    ui.add_enabled_ui(!pdf, |ui| {
+                        egui::ComboBox::from_id_salt("zhconvert")
+                            .selected_text(s.convert.label())
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for c in ZhConvert::ALL {
+                                    ui.selectable_value(&mut s.convert, c, c.label());
+                                }
+                            });
+                    });
                     ui.end_row();
                 });
 
@@ -2068,14 +2236,14 @@ impl ReaderApp {
                     for (k, v) in [
                         ("空格 / PageDown", "向下翻一屏（到章末自动进入下一章）"),
                         ("Shift+空格 / PageUp", "向上翻一屏"),
-                        ("← / →", "上一章 / 下一章"),
+                        ("← / →", "上一章 / 下一章（PDF：上一页 / 下一页）"),
                         ("↑ / ↓", "小幅滚动"),
                         ("拖动鼠标", "选中文字（可划线、写笔记、复制、从这里朗读）"),
                         ("空格（朗读时）", "暂停 / 继续朗读"),
                         ("Ctrl/⌘ + C", "复制选中的文字"),
                         ("Ctrl/⌘ + F", "全书搜索"),
                         ("Ctrl/⌘ + O", "打开文件"),
-                        ("Ctrl/⌘ + 加号 / 减号", "放大 / 缩小字号"),
+                        ("Ctrl/⌘ + 加号 / 减号", "放大 / 缩小字号（PDF：缩放页面）"),
                         ("F11", "全屏"),
                         ("Esc", "关闭面板 / 退出全屏"),
                     ] {
@@ -2353,7 +2521,7 @@ impl ReaderApp {
                 }
             }
             (MenuAct::Copy, _) => {
-                if let Some(t) = self.selected_text() {
+                if let Some(t) = self.copy_text() {
                     ctx.copy_text(t);
                 }
                 self.sel = None;
@@ -2364,12 +2532,15 @@ impl ReaderApp {
             }
             (MenuAct::Delete, None) => {}
             (MenuAct::Read, _) => {
-                let from = match hid {
-                    Some(id) => self.notes.highlights.iter().find(|h| h.id == id).map(|h| h.anchor.start),
-                    None => self.sel_range().map(|(a, _)| a),
+                let (chapter, from) = match hid {
+                    Some(id) => match self.notes.highlights.iter().find(|h| h.id == id) {
+                        Some(h) => (h.anchor.chapter, Some(h.anchor.start)),
+                        None => (self.chapter, None),
+                    },
+                    None => (self.sel_chapter, self.sel_range().map(|(a, _)| a)),
                 };
                 self.sel = None;
-                self.start_aloud(ctx, self.chapter, from);
+                self.start_aloud(ctx, chapter, from);
             }
         }
     }
@@ -2385,7 +2556,7 @@ impl ReaderApp {
             if edit.quote.chars().count() > 120 {
                 quote.push('…');
             }
-            ui.label(RichText::new(quote.replace('\n', " ")).weak());
+            ui.label(RichText::new(pdf::tidy(&quote.replace('\n', " "))).weak());
             ui.add_space(8.0);
             let r = ui.add(
                 egui::TextEdit::multiline(&mut edit.text)
@@ -2481,6 +2652,51 @@ impl ReaderApp {
             }
         }
 
+        if let Some(ask) = &mut self.ask_password {
+            let mut done: Option<bool> = None; // Some(true) 打开，Some(false) 取消
+            let resp = egui::Modal::new(Id::unique("pdf-password")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("这个 PDF 有密码");
+                ui.add_space(6.0);
+                ui.label(file_name(&ask.path));
+                if ask.wrong {
+                    ui.colored_label(ui.visuals().error_fg_color, "密码不对，再试一次。");
+                }
+                ui.add_space(6.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut ask.text)
+                        .password(true)
+                        .hint_text("输入打开密码")
+                        .desired_width(f32::INFINITY),
+                );
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    done = Some(true);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("打开").clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("取消").clicked() {
+                        done = Some(false);
+                    }
+                });
+                ui.label(RichText::new("密码不会被保存，每次打开都要输入。").weak().small());
+            });
+            if resp.should_close() && done.is_none() {
+                done = Some(false);
+            }
+            if let Some(go) = done
+                && let Some(ask) = self.ask_password.take()
+                && go
+            {
+                self.open_with(ctx, ask.path, None, Some(ask.text));
+            }
+        }
+
         if let Some(loading) = &self.loading {
             egui::Modal::new(Id::unique("loading-modal")).show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -2498,7 +2714,7 @@ impl ReaderApp {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "松开鼠标，打开这本小说",
+                "松开鼠标，打开这本书",
                 FontId::proportional(28.0),
                 Color32::WHITE,
             );
@@ -2514,7 +2730,11 @@ impl eframe::App for ReaderApp {
 
         self.toolbar(ui);
         if self.view == View::Read && self.book.is_some() {
-            self.status_bar(ui);
+            if self.pdf.is_some() {
+                self.pdf_status_bar(ui);
+            } else {
+                self.status_bar(ui);
+            }
             if self.aloud.is_some() {
                 self.aloud_bar(ui);
             }
@@ -2624,9 +2844,13 @@ fn caret_rect(laid: &Laid, indent: usize, p: TextPos) -> Option<Rect> {
 
 fn pick_txt() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("选择 TXT 小说")
-        .add_filter("TXT 小说", &["txt", "TXT"])
+        .set_title("选择 TXT 小说或 PDF")
+        .add_filter("TXT 小说 / PDF", &["txt", "TXT", "pdf", "PDF"])
         .pick_file()
+}
+
+fn is_pdf(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
 fn file_name(p: &Path) -> String {

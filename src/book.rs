@@ -82,6 +82,8 @@ pub struct Book {
     /// 实际使用的编码（Auto 时为识别结果）。
     pub encoding: Encoding,
     pub chapters: Vec<Chapter>,
+    /// PDF：每章是一页、每页整页一段（见 pdf.rs）
+    pub pdf: bool,
 }
 
 pub struct Hit {
@@ -110,14 +112,36 @@ impl Book {
             text,
             encoding,
             chapters,
+            pdf: false,
         })
+    }
+
+    /// PDF：每页一章，页文字原样保留（字符序号要和 PDFium 对齐，所以不裁剪）。
+    pub fn from_pages(path: &Path, title: String, pages: Vec<String>, titles: Vec<String>) -> Book {
+        let mut text = String::with_capacity(pages.iter().map(|p| p.len() + 1).sum());
+        let mut chapters = Vec::with_capacity(pages.len());
+        for (i, page) in pages.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            let start = text.len();
+            text.push_str(page);
+            chapters.push(Chapter {
+                title: titles.get(i).cloned().unwrap_or_else(|| format!("第 {} 页", i + 1)),
+                head: start,
+                body: start..text.len(),
+                hidden: 0,
+                repeated: 0,
+            });
+        }
+        Book { path: path.to_path_buf(), title, text, encoding: Encoding::Utf8, chapters, pdf: true }
     }
 
     #[cfg(test)]
     pub fn from_str(raw: &str, opts: &LoadOptions) -> Book {
         let raw = clean::convert(raw.to_string(), opts.convert);
         let (text, chapters) = process(&raw, split_chapters(&raw), opts);
-        Book { path: PathBuf::from("/test.txt"), title: "测试".into(), text, encoding: Encoding::Utf8, chapters }
+        Book { path: PathBuf::from("/test.txt"), title: "测试".into(), text, encoding: Encoding::Utf8, chapters, pdf: false }
     }
 
     /// 某一章的段落（处理后每段一行），返回字节区间。
@@ -125,6 +149,9 @@ impl Book {
         let Some(ch) = self.chapters.get(chapter) else {
             return Vec::new();
         };
+        if self.pdf {
+            return if ch.body.is_empty() { Vec::new() } else { vec![ch.body.clone()] };
+        }
         let mut out = Vec::new();
         let mut pos = ch.body.start;
         for line in self.text[ch.body.clone()].split_inclusive('\n') {
@@ -151,6 +178,9 @@ impl Book {
         let Some(ch) = self.chapters.get(chapter) else {
             return 0.0;
         };
+        if self.pdf {
+            return ((chapter as f32 + within.clamp(0.0, 1.0)) / self.chapters.len() as f32).clamp(0.0, 1.0);
+        }
         let len = self.text.len().max(1) as f32;
         let here = ch.head as f32 + (ch.body.end - ch.head) as f32 * within.clamp(0.0, 1.0);
         (here / len).clamp(0.0, 1.0)
@@ -159,6 +189,15 @@ impl Book {
     pub fn search(&self, query: &str) -> Vec<Hit> {
         if query.is_empty() {
             return Vec::new();
+        }
+        if self.pdf {
+            // PDF 的词可能被换行拆开：忽略空白查找，且不跨页
+            return crate::pdf::find_loose(&self.text, query)
+                .into_iter()
+                .filter(|r| self.chapter_of(r.start) == self.chapter_of(r.end - 1))
+                .take(MAX_HITS)
+                .map(|r| Hit { pos: r.start, chapter: self.chapter_of(r.start), snippet: crate::pdf::tidy(&snippet(&self.text, r.start, r.len())) })
+                .collect();
         }
         self.text
             .match_indices(query)
@@ -580,6 +619,7 @@ mod tests {
             chapters: split_chapters(&text),
             text,
             encoding: Encoding::Utf8,
+            pdf: false,
         };
         let paras = book.paragraphs(0);
         assert_eq!(paras.len(), 2);
@@ -636,7 +676,7 @@ mod tests {
         }
         let opts = LoadOptions { reflow: true, ..Default::default() };
         let (text, chs) = process(&raw, split_chapters(&raw), &opts);
-        let book = Book { path: PathBuf::new(), title: "t".into(), text, encoding: Encoding::Utf8, chapters: chs };
+        let book = Book { path: PathBuf::new(), title: "t".into(), text, encoding: Encoding::Utf8, chapters: chs, pdf: false };
         let paras = book.paragraphs(0);
         assert_eq!(paras.len(), 30, "每段应合并成一行");
         assert_eq!(&book.text[paras[0].clone()], para);

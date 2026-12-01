@@ -1,6 +1,6 @@
 # 小说阅读器（novel-reader）
 
-本地 TXT 小说阅读器。几十 MB、几千章的 TXT 也能秒开，编码、章节、广告都自动处理，打开就能读。
+本地 TXT 小说阅读器，也能看 PDF。几十 MB、几千章的 TXT 也能秒开，编码、章节、广告都自动处理，打开就能读。
 
 Rust + egui/eframe 0.37 写的桌面应用，支持 macOS / Windows / Linux。
 
@@ -23,23 +23,27 @@ Rust + egui/eframe 0.37 写的桌面应用，支持 macOS / Windows / Linux。
   - Edge 在线声音（免费、需联网；晓晓、云希等）
   - AI 声音（自己填 Key，按字数向服务商付费）：OpenAI 兼容接口（默认硅基流动 CosyVoice2）、Azure 语音、MiniMax、豆包（火山引擎 V3）
   - 在线声音出错（断网、Key 不对、余额不足）时自动改用系统声音接着读，也可以关掉
+- **PDF**：按原样逐页显示（连续滚动，可缩放、夜间反色），目录用 PDF 自带的书签（没有书签就列出每一页），全书搜索、划线笔记、导出、朗读都和 TXT 一样能用（读完一页接着读下一页）。加了密码的 PDF 会请你输入密码；扫描版 PDF 只有图片，能看，但不能选字、搜索、朗读
 - **书架**：自动记住每本书读到哪里，换章立即保存；下次启动自动打开上次的书
 - 目录（可按章节号筛选）、全书搜索（结果高亮，点击跳转）
 - 字号 / 行距 / 段距 / 版面宽度 / 首行缩进；白纸、羊皮纸、护眼绿、夜间四种背景
 - 正文字体：黑体、宋体、楷体、仿宋（从系统里找），或指定字体文件
-- 快捷键：空格/PageDown 翻页（章末自动进入下一章；朗读时空格是暂停/继续）、←/→ 换章、⌘F 搜索、⌘O 打开、⌘+/- 字号、F11 全屏
+- 快捷键：空格/PageDown 翻页（章末自动进入下一章；朗读时空格是暂停/继续）、←/→ 换章（PDF 换页）、⌘F 搜索、⌘O 打开、⌘+/- 字号（PDF 缩放）、F11 全屏
 
-存档位置（笔记在同目录的 `notes/` 里，朗读设置和 Key 在同目录的 `tts.json`，只有自己能读）：macOS `~/Library/Application Support/novel-reader/library.json`，
+存档位置（笔记在同目录的 `notes/` 里，朗读设置和 Key 在同目录的 `tts.json`，只有自己能读；`pdf-text/` 是 PDF 文字缓存，可以随时删）：macOS `~/Library/Application Support/novel-reader/library.json`，
 Windows `%APPDATA%\novel-reader\data\library.json`，Linux `~/.local/share/novel-reader/library.json`。
 
 ## 从源码运行
 
-需要 Rust 1.85 以上（edition 2024）。
+需要 Rust 1.88 以上（edition 2024）。
 
 ```sh
-cargo run --release -- /path/to/小说.txt   # 或启动后点「打开」、把 txt 拖进窗口
+./scripts/fetch-pdfium.sh mac-univ pdfium   # 第一次：下载 PDF 组件到 pdfium/（Windows 用 win-x64，Linux 用 linux-x64）
+cargo run -- /path/to/小说.txt              # 或启动后点「打开」、把 txt / pdf 拖进窗口
 cargo test
 ```
+
+调试构建会自动从仓库的 `pdfium/` 加载 PDF 组件；release 构建从可执行文件旁边（macOS 是 `.app/Contents/Frameworks`）加载，也可以用环境变量 `NOVEL_READER_PDFIUM=<目录>` 指定。找不到时只有 PDF 打不开，TXT 不受影响。
 
 打包：
 
@@ -56,8 +60,9 @@ python3 assets/make_icon.py      # 重新生成图标（需要 Pillow）
   目录、搜索、进度都基于它，章节只存字节区间；界面只排版当前章，所以书再大翻页也不卡
 - 中文界面字体靠 eframe 0.37 自带的 `system_fonts`（fontique）系统字体回退，不打包任何字体
 - 存档先写临时文件再改名，强制退出也不会丢进度或损坏存档
+- PDF：用 [PDFium](https://pdfium.googlesource.com/pdfium/)（[pdfium-render](https://github.com/ajrcarey/pdfium-render) + [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 预编译库，运行时加载）。每页当成一“章”、整页文字当成一“段”装进和 TXT 一样的结构，所以目录、搜索、划线、朗读都复用同一套逻辑；页文字和 PDFium 的字符序号一一对应，划线直接按字符框画。页面图片在后台线程按需渲染，只保留屏幕附近几页
 - 朗读：本章按句切分；后台线程预合成后两句，按顺序交给 rodio 播放，界面只收“正在读第几句”的事件。各家声音统一成“一句文字 → 一段音频”，系统声音也是先合成成 WAV 再播（macOS `say`、Windows `System.Speech`、Linux `espeak-ng`），所以高亮、跳句、定时对所有声音都一样
 
 ## 许可证
 
-MIT。繁简转换使用 [ferrous-opencc](https://github.com/apoint123/ferrous-opencc)（Apache-2.0）及 OpenCC 词库。
+MIT。繁简转换使用 [ferrous-opencc](https://github.com/apoint123/ferrous-opencc)（Apache-2.0）及 OpenCC 词库。安装包里附带的 PDFium 是 BSD-3-Clause 等许可，许可证文件随库一起放在 `PDFium-licenses/`。

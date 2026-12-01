@@ -80,6 +80,10 @@ pub struct Settings {
     /// 修复固定宽度断行
     pub reflow: bool,
     pub convert: ZhConvert,
+    /// PDF 缩放：1.0 = 适合宽度
+    pub pdf_zoom: f32,
+    /// 夜间主题下 PDF 反色显示
+    pub pdf_invert: bool,
 }
 
 impl Default for Settings {
@@ -96,6 +100,8 @@ impl Default for Settings {
             custom_rules: Vec::new(),
             reflow: true,
             convert: ZhConvert::None,
+            pdf_zoom: 1.0,
+            pdf_invert: true,
         }
     }
 }

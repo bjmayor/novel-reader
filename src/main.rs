@@ -7,6 +7,7 @@ mod clean;
 mod fonts;
 mod notes;
 mod state;
+mod pdf;
 mod tts;
 
 use std::path::PathBuf;

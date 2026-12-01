@@ -6,13 +6,15 @@ cd "$(dirname "$0")/.."
 
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 APP_NAME="小说阅读器"
-APP="dist/$APP_NAME.app"
+# 输出目录（默认 dist/，会先清空）
+DIST="${DIST:-dist}"
+APP="$DIST/$APP_NAME.app"
 
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
   cargo build --release --target "$target"
 done
 
-rm -rf dist
+rm -rf "$DIST"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 lipo -create -output "$APP/Contents/MacOS/novel-reader" \
   target/aarch64-apple-darwin/release/novel-reader \
@@ -48,6 +50,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# PDF 组件：动态库放 Frameworks（随 app 一起签名），许可证放 Resources
+PDFIUM="$(mktemp -d)"
+./scripts/fetch-pdfium.sh mac-univ "$PDFIUM"
+mkdir -p "$APP/Contents/Frameworks"
+cp "$PDFIUM/libpdfium.dylib" "$APP/Contents/Frameworks/"
+cp -R "$PDFIUM/PDFium-licenses" "$APP/Contents/Resources/"
+rm -rf "$PDFIUM"
+
 # 没有开发者证书：只做 ad-hoc 签名（Apple 芯片要求至少有签名）
 codesign --force --deep --sign - "$APP"
 
@@ -56,5 +66,5 @@ STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO \
-  "dist/novel-reader-$VERSION-macos-universal.dmg" >/dev/null
-echo "✅ dist/novel-reader-$VERSION-macos-universal.dmg"
+  "$DIST/novel-reader-$VERSION-macos-universal.dmg" >/dev/null
+echo "✅ $DIST/novel-reader-$VERSION-macos-universal.dmg"

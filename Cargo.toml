@@ -1,6 +1,6 @@
 [package]
 name = "novel-reader"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "本地 TXT 小说阅读器"
 license = "MIT"
@@ -16,6 +16,13 @@ regex = "1"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 语音朗读
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "wav"] }
+msedge-tts = "0.4"
+ureq = "3"
+base64 = "0.22"
+# msedge-tts 同时带进了 ring 和 aws-lc-rs，启动时要指定一个
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [profile.release]
 opt-level = 3

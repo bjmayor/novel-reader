@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Button, Color32, FontFamily, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect, RichText,
@@ -15,6 +16,9 @@ use crate::clean::ZhConvert;
 use crate::fonts::{self, FontOption, READER_FAMILY};
 use crate::notes::{self, Anchor, HlColor, TextPos};
 use crate::state::{self, Saved, Settings, Theme};
+use crate::tts::engine::{Cmd, Event, Narrator};
+use crate::tts::providers::Voice;
+use crate::tts::{self, Source, TtsConfig, TtsError};
 
 const APP_TITLE: &str = "小说阅读器";
 
@@ -51,7 +55,37 @@ enum MenuAct {
     Note,
     Copy,
     Delete,
+    Read,
 }
+
+/// 正在朗读的一章。
+struct Aloud {
+    id: u64,
+    chapter: usize,
+    sentences: Vec<tts::Sentence>,
+    cur: usize,
+    status: AloudStatus,
+    notice: Option<String>,
+}
+
+#[derive(PartialEq)]
+enum AloudStatus {
+    Waiting,
+    Playing,
+    Paused,
+    Failed(String),
+}
+
+/// 定时关闭。
+#[derive(PartialEq, Clone, Copy)]
+enum Sleep {
+    Off,
+    At(Instant),
+    ChapterEnd,
+}
+
+const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+const TRIAL_TEXT: &str = "这是朗读试听。花果山福地，水帘洞洞天。";
 
 /// 正在编辑的笔记；id 为 None 表示从当前选区新建划线。
 struct NoteEdit {
@@ -60,6 +94,8 @@ struct NoteEdit {
     text: String,
     focus: bool,
 }
+
+type VoicesResult = (Source, Result<Vec<Voice>, TtsError>);
 
 /// 本帧排好版的段落：屏幕位置 + 排版结果。
 type Laid = Vec<(Rect, Arc<Galley>)>;
@@ -131,6 +167,27 @@ pub struct ReaderApp {
     notes_filter: Option<HlColor>,
     notes_only_text: bool,
     confirm_remove: Option<PathBuf>,
+
+    // 朗读
+    tts_cfg: TtsConfig,
+    /// 已写盘 / 已发给引擎的设置，以及最后一次改动的时间（改完停一会儿再生效）
+    tts_written: TtsConfig,
+    tts_sent: TtsConfig,
+    tts_seen: TtsConfig,
+    tts_changed: Instant,
+    narrator: Option<Narrator>,
+    aloud: Option<Aloud>,
+    next_aloud_id: u64,
+    aloud_follow: bool,
+    sleep: Sleep,
+    /// 屏幕上第一段（朗读从这里开始）
+    first_visible: usize,
+    voice_list: Option<(Source, Vec<Voice>)>,
+    voices_rx: Option<Receiver<VoicesResult>>,
+    voices_msg: Option<String>,
+    trial_id: Option<u64>,
+    trial_msg: Option<String>,
+    show_tts_settings: bool,
 }
 
 impl ReaderApp {
@@ -155,6 +212,7 @@ impl ReaderApp {
             .and_then(|k| k.strip_prefix("file:"))
             .and_then(|p| fonts::load_file(Path::new(p)).ok());
 
+        let tts_cfg = tts::load();
         let mut app = Self {
             saved,
             view: View::Shelf,
@@ -199,6 +257,23 @@ impl ReaderApp {
             notes_filter: None,
             notes_only_text: false,
             confirm_remove: None,
+            tts_cfg: tts_cfg.clone(),
+            tts_written: tts_cfg.clone(),
+            tts_sent: tts_cfg.clone(),
+            tts_seen: tts_cfg,
+            tts_changed: Instant::now(),
+            narrator: None,
+            aloud: None,
+            next_aloud_id: 1,
+            aloud_follow: false,
+            sleep: Sleep::Off,
+            first_visible: 0,
+            voice_list: None,
+            voices_rx: None,
+            voices_msg: None,
+            trial_id: None,
+            trial_msg: None,
+            show_tts_settings: false,
         };
         app.written = app.saved.clone();
         app.rules_edit = app.saved.settings.custom_rules.join("\n");
@@ -268,6 +343,7 @@ impl ReaderApp {
         self.toc_filter.clear();
         self.sel = None;
         self.menu = None;
+        self.stop_aloud();
         self.go_to(chapter, Target::Offset(scroll));
         self.load_notes();
     }
@@ -340,6 +416,240 @@ impl ReaderApp {
 
     fn highlight_mut(&mut self, id: u64) -> Option<&mut notes::Highlight> {
         self.notes.highlights.iter_mut().find(|h| h.id == id)
+    }
+
+    // -----------------------------------------------------------------------
+    // 朗读
+
+    fn narrator(&mut self, ctx: &egui::Context) -> &Narrator {
+        self.narrator.get_or_insert_with(|| {
+            let ctx = ctx.clone();
+            Narrator::spawn(move || ctx.request_repaint())
+        })
+    }
+
+    /// 从某章某处开始读；`from` 为 None 时从章节标题读起。
+    fn start_aloud(&mut self, ctx: &egui::Context, chapter: usize, from: Option<TextPos>) {
+        let Some(book) = &self.book else { return };
+        let Some(ch) = book.chapters.get(chapter) else { return };
+        let paras = book.paragraphs(chapter);
+        let texts: Vec<&str> = paras.iter().map(|r| &book.text[r.clone()]).collect();
+        let sentences = tts::split(&ch.title, &texts);
+        if sentences.is_empty() {
+            return;
+        }
+        let start = from.map_or(0, |p| {
+            sentences
+                .iter()
+                .position(|s| s.para != tts::TITLE && (s.para > p.para || (s.para == p.para && s.end > p.ch)))
+                .unwrap_or(0)
+        });
+        let id = self.next_aloud_id;
+        self.next_aloud_id += 1;
+        self.trial_id = None;
+        let cfg = self.tts_cfg.clone();
+        self.tts_sent = cfg.clone();
+        let texts = sentences.iter().map(|s| s.text.clone()).collect();
+        self.narrator(ctx).send(Cmd::Load { id, texts, start, cfg });
+        self.aloud = Some(Aloud { id, chapter, sentences, cur: start, status: AloudStatus::Waiting, notice: None });
+        self.aloud_follow = true;
+    }
+
+    fn stop_aloud(&mut self) {
+        if let Some(n) = &self.narrator
+            && (self.aloud.is_some() || self.trial_id.is_some())
+        {
+            n.send(Cmd::Stop);
+        }
+        self.aloud = None;
+        self.trial_id = None;
+        self.sleep = Sleep::Off;
+    }
+
+    /// 播放 / 暂停；还没开始读时从屏幕顶上那段开始。
+    fn toggle_aloud(&mut self, ctx: &egui::Context) {
+        let Some(a) = &mut self.aloud else {
+            let from = (self.scroll_y > 5.0).then_some(TextPos { para: self.first_visible, ch: 0 });
+            self.start_aloud(ctx, self.chapter, from);
+            return;
+        };
+        let cmd = match a.status {
+            AloudStatus::Playing | AloudStatus::Waiting => {
+                a.status = AloudStatus::Paused;
+                Cmd::Pause
+            }
+            AloudStatus::Paused | AloudStatus::Failed(_) => {
+                a.status = AloudStatus::Waiting;
+                a.notice = None;
+                self.aloud_follow = true;
+                Cmd::Resume
+            }
+        };
+        self.narrator(ctx).send(cmd);
+    }
+
+    fn seek_aloud(&mut self, ctx: &egui::Context, delta: isize) {
+        let Some(a) = &mut self.aloud else { return };
+        let Some(i) = a.cur.checked_add_signed(delta).filter(|i| *i < a.sentences.len()) else { return };
+        a.cur = i;
+        if a.status != AloudStatus::Paused {
+            a.status = AloudStatus::Waiting;
+        }
+        self.aloud_follow = true;
+        self.narrator(ctx).send(Cmd::Seek(i));
+    }
+
+    /// 处理朗读事件、定时关闭、设置变化。
+    fn poll_aloud(&mut self, ctx: &egui::Context) {
+        let events: Vec<Event> = self.narrator.as_ref().map(|n| n.rx.try_iter().collect()).unwrap_or_default();
+        let mut finished = false;
+        for e in events {
+            let id = match &e {
+                Event::Playing { id, .. }
+                | Event::Waiting { id, .. }
+                | Event::Finished { id }
+                | Event::Notice { id, .. }
+                | Event::Failed { id, .. } => *id,
+            };
+            if Some(id) == self.trial_id {
+                self.trial_msg = match e {
+                    Event::Failed { msg, .. } => Some(format!("试听失败：{msg}")),
+                    Event::Notice { msg, .. } => Some(msg),
+                    Event::Waiting { .. } => Some("正在合成…".into()),
+                    Event::Playing { .. } => Some("正在试听…".into()),
+                    Event::Finished { .. } => None,
+                };
+                continue;
+            }
+            let Some(a) = self.aloud.as_mut().filter(|a| a.id == id) else { continue };
+            match e {
+                Event::Playing { idx, .. } => {
+                    a.cur = idx;
+                    if a.status != AloudStatus::Paused {
+                        a.status = AloudStatus::Playing;
+                    }
+                    self.aloud_follow = true;
+                }
+                Event::Waiting { idx, .. } => {
+                    a.cur = idx;
+                    if a.status != AloudStatus::Paused {
+                        a.status = AloudStatus::Waiting;
+                    }
+                }
+                Event::Notice { msg, .. } => a.notice = Some(msg),
+                Event::Failed { idx, msg, .. } => {
+                    a.cur = idx;
+                    a.status = AloudStatus::Failed(msg);
+                }
+                Event::Finished { .. } => finished = true,
+            }
+        }
+        if finished && let Some(a) = self.aloud.take() {
+            let total = self.book.as_ref().map_or(0, |b| b.chapters.len());
+            if self.sleep == Sleep::ChapterEnd || a.chapter + 1 >= total {
+                self.sleep = Sleep::Off;
+            } else {
+                // 读完这章：接着读下一章；正在看这一章的话页面也跟过去
+                if self.chapter == a.chapter {
+                    self.go_to(a.chapter + 1, Target::Top);
+                }
+                self.start_aloud(ctx, a.chapter + 1, None);
+            }
+        }
+
+        if let Sleep::At(t) = self.sleep {
+            let now = Instant::now();
+            if now >= t {
+                self.sleep = Sleep::Off;
+                if let Some(a) = &mut self.aloud
+                    && a.status != AloudStatus::Paused
+                {
+                    a.status = AloudStatus::Paused;
+                    a.notice = Some("定时到了，已暂停".into());
+                    self.narrator(ctx).send(Cmd::Pause);
+                }
+            } else {
+                ctx.request_repaint_after((t - now).min(Duration::from_secs(30)));
+            }
+        }
+
+        // 设置改完停 0.6 秒再生效（打字时别每个字都重新合成）
+        if self.tts_cfg != self.tts_seen {
+            self.tts_seen = self.tts_cfg.clone();
+            self.tts_changed = Instant::now();
+        }
+        if self.tts_cfg != self.tts_sent || self.tts_cfg != self.tts_written {
+            let wait = Duration::from_millis(600);
+            if self.tts_changed.elapsed() >= wait {
+                self.flush_tts_cfg();
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+
+        if let Some(rx) = &self.voices_rx {
+            match rx.try_recv() {
+                Ok((src, r)) => {
+                    self.voices_rx = None;
+                    match r {
+                        Ok(list) if list.is_empty() => self.voices_msg = Some("没有找到中文音色".into()),
+                        Ok(list) => {
+                            self.voices_msg = None;
+                            self.voice_list = Some((src, list));
+                        }
+                        Err(e) => self.voices_msg = Some(format!("获取失败：{e}")),
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.voices_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn flush_tts_cfg(&mut self) {
+        if self.tts_cfg != self.tts_sent {
+            self.tts_sent = self.tts_cfg.clone();
+            if let Some(n) = &self.narrator {
+                n.send(Cmd::Config(self.tts_cfg.clone()));
+            }
+            // 换了声音，之前的出错提示就过时了
+            if let Some(a) = &mut self.aloud {
+                a.notice = None;
+                // 引擎收到新设置会自己接着读
+                if let AloudStatus::Failed(_) = a.status {
+                    a.status = AloudStatus::Waiting;
+                }
+            }
+        }
+        if self.tts_cfg != self.tts_written {
+            self.tts_written = self.tts_cfg.clone();
+            if let Err(e) = tts::store(&self.tts_cfg) {
+                eprintln!("保存朗读设置失败：{e}");
+            }
+        }
+    }
+
+    fn fetch_voices(&mut self, ctx: &egui::Context, src: Source) {
+        let (tx, rx) = mpsc::channel();
+        let cfg = self.tts_cfg.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((src, tts::providers::voices(&cfg, src)));
+            ctx.request_repaint();
+        });
+        self.voices_rx = Some(rx);
+        self.voices_msg = None;
+    }
+
+    fn trial(&mut self, ctx: &egui::Context) {
+        self.stop_aloud();
+        let id = self.next_aloud_id;
+        self.next_aloud_id += 1;
+        let cfg = self.tts_cfg.clone();
+        self.tts_sent = cfg.clone();
+        self.narrator(ctx).send(Cmd::Load { id, texts: vec![TRIAL_TEXT.into()], start: 0, cfg });
+        self.trial_id = Some(id);
+        self.trial_msg = Some("正在合成…".into());
     }
 
     fn go_to(&mut self, chapter: usize, target: Target) {
@@ -552,6 +862,7 @@ impl ReaderApp {
         if let Some(path) = dropped {
             self.open(ctx, path, None);
         }
+        self.poll_aloud(ctx);
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -591,6 +902,8 @@ impl ReaderApp {
                 self.sel = None;
             } else if self.fullscreen {
                 self.set_fullscreen(ctx, false);
+            } else if self.show_tts_settings {
+                self.show_tts_settings = false;
             } else if self.show_settings {
                 self.show_settings = false;
             } else if self.show_search {
@@ -611,18 +924,27 @@ impl ReaderApp {
         {
             ctx.copy_text(t);
         }
-        let (right, left, pgdn, pgup, down, up, home, end) = ctx.input_mut(|i| {
+        let (right, left, pgdn, pgup, down, up, home, end, space) = ctx.input_mut(|i| {
             (
                 i.consume_key(none, Key::ArrowRight),
                 i.consume_key(none, Key::ArrowLeft),
-                i.consume_key(none, Key::PageDown) || i.consume_key(none, Key::Space),
+                i.consume_key(none, Key::PageDown),
                 i.consume_key(none, Key::PageUp) || i.consume_key(Modifiers::SHIFT, Key::Space),
                 i.consume_key(none, Key::ArrowDown),
                 i.consume_key(none, Key::ArrowUp),
                 i.consume_key(none, Key::Home),
                 i.consume_key(none, Key::End),
+                i.consume_key(none, Key::Space),
             )
         });
+        // 朗读时空格是播放 / 暂停，否则是翻页
+        if space {
+            if self.aloud.is_some() {
+                self.toggle_aloud(ctx);
+            } else {
+                self.page(1.0);
+            }
+        }
         if right {
             self.next_chapter();
         }
@@ -701,6 +1023,15 @@ impl ReaderApp {
                     {
                         self.show_search = false;
                     }
+                    let on = self.aloud.is_some();
+                    let tip = if on { "停止朗读" } else { "从屏幕顶上这段开始朗读（选中文字后也可以从那里读）" };
+                    if ui.selectable_label(on, "🔊 朗读").on_hover_text(tip).clicked() {
+                        if on {
+                            self.stop_aloud();
+                        } else {
+                            self.toggle_aloud(&ctx);
+                        }
+                    }
                 }
                 ui.toggle_value(&mut self.show_settings, "Aa 设置")
                     .on_hover_text("字号、背景、字体等");
@@ -756,6 +1087,155 @@ impl ReaderApp {
         match go {
             Some(true) => self.next_chapter(),
             Some(false) => self.prev_chapter(Target::Top),
+            None => {}
+        }
+    }
+
+    /// 朗读播放条（在状态栏上面）。
+    fn aloud_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(a) = &self.aloud else { return };
+        let (cur, total, chapter) = (a.cur, a.sentences.len(), a.chapter);
+        let status = match &a.status {
+            AloudStatus::Waiting => None,
+            AloudStatus::Playing => Some(String::new()),
+            AloudStatus::Paused => Some("已暂停".to_string()),
+            AloudStatus::Failed(m) => Some(m.clone()),
+        };
+        let failed = matches!(a.status, AloudStatus::Failed(_));
+        let paused = matches!(a.status, AloudStatus::Paused | AloudStatus::Failed(_));
+        let notice = a.notice.clone();
+        let other_chapter = chapter != self.chapter;
+        let chapter_title = self.book.as_ref().and_then(|b| b.chapters.get(chapter)).map(|c| c.title.clone()).unwrap_or_default();
+        let src = self.tts_cfg.source;
+        let voice = self.tts_cfg.get(src).filled(src).voice;
+        let voice_name = self
+            .voice_list
+            .as_ref()
+            .filter(|(s, _)| *s == src)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| tts::providers::builtin_voices(src, self.tts_cfg.get(src)))
+            .into_iter()
+            .find(|v| v.id == voice)
+            .map_or(voice, |v| v.name);
+        let voice_name = if voice_name.is_empty() { "系统默认".to_string() } else { voice_name };
+
+        #[derive(Clone, Copy)]
+        enum Act {
+            Prev,
+            Toggle,
+            Next,
+            Stop,
+            Back,
+            Settings,
+            DismissNotice,
+        }
+        let mut act = None;
+        let mut speed = self.tts_cfg.speed();
+        let mut sleep = self.sleep;
+        egui::Panel::bottom("aloud").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(cur > 0, Button::new("⏮ 上一句")).clicked() {
+                    act = Some(Act::Prev);
+                }
+                let label = if paused { "▶ 继续" } else { "⏸ 暂停" };
+                if ui.add(Button::new(RichText::new(label).strong()).min_size([72.0, 0.0].into())).on_hover_text("空格键").clicked() {
+                    act = Some(Act::Toggle);
+                }
+                if ui.add_enabled(cur + 1 < total, Button::new("下一句 ⏭")).clicked() {
+                    act = Some(Act::Next);
+                }
+                if ui.button("■ 停止").clicked() {
+                    act = Some(Act::Stop);
+                }
+                ui.separator();
+                egui::ComboBox::from_id_salt("aloud-speed")
+                    .selected_text(format!("语速 {speed}×"))
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for v in SPEEDS {
+                            ui.selectable_value(&mut speed, v, format!("{v}×"));
+                        }
+                    });
+                let sleep_text = match sleep {
+                    Sleep::Off => "定时关闭".to_string(),
+                    Sleep::ChapterEnd => "读完本章停".to_string(),
+                    Sleep::At(t) => {
+                        let m = t.saturating_duration_since(Instant::now()).as_secs().div_ceil(60);
+                        format!("{m} 分钟后停")
+                    }
+                };
+                egui::ComboBox::from_id_salt("aloud-sleep").selected_text(sleep_text).width(110.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(sleep == Sleep::Off, "不定时").clicked() {
+                        sleep = Sleep::Off;
+                    }
+                    for m in [15u64, 30, 60, 90] {
+                        if ui.selectable_label(false, format!("{m} 分钟后")).clicked() {
+                            sleep = Sleep::At(Instant::now() + Duration::from_secs(m * 60));
+                        }
+                    }
+                    if ui.selectable_label(sleep == Sleep::ChapterEnd, "读完本章").clicked() {
+                        sleep = Sleep::ChapterEnd;
+                    }
+                });
+                ui.separator();
+                match &status {
+                    None => {
+                        ui.spinner();
+                        ui.label(RichText::new("正在合成…").weak());
+                    }
+                    Some(m) if failed => {
+                        ui.label(RichText::new(format!("⚠ {m}")).color(ui.visuals().error_fg_color));
+                        if ui.button("重试").clicked() {
+                            act = Some(Act::Toggle);
+                        }
+                        if ui.button("换个声音…").clicked() {
+                            act = Some(Act::Settings);
+                        }
+                    }
+                    Some(m) => {
+                        ui.label(RichText::new(m).weak());
+                    }
+                }
+                if other_chapter {
+                    if ui.button(format!("回到正在读的 {chapter_title}")).clicked() {
+                        act = Some(Act::Back);
+                    }
+                } else if let Some(n) = &notice {
+                    ui.label(RichText::new(n).weak());
+                    if ui.small_button("×").on_hover_text("关掉这条提示").clicked() {
+                        act = Some(Act::DismissNotice);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("声音…").on_hover_text("换声音、填 Key").clicked() {
+                        act = Some(Act::Settings);
+                    }
+                    ui.add(egui::Label::new(RichText::new(format!("{} · {voice_name}", src.short())).weak()).truncate());
+                });
+            });
+            ui.add_space(2.0);
+        });
+        if speed != self.tts_cfg.speed() {
+            self.tts_cfg.speed = speed;
+        }
+        self.sleep = sleep;
+        match act {
+            Some(Act::Prev) => self.seek_aloud(&ctx, -1),
+            Some(Act::Next) => self.seek_aloud(&ctx, 1),
+            Some(Act::Toggle) => self.toggle_aloud(&ctx),
+            Some(Act::Stop) => self.stop_aloud(),
+            Some(Act::Back) => {
+                self.go_to(chapter, Target::Top);
+                self.aloud_follow = true;
+            }
+            Some(Act::Settings) => self.show_tts_settings = true,
+            Some(Act::DismissNotice) => {
+                if let Some(a) = &mut self.aloud {
+                    a.notice = None;
+                }
+            }
             None => {}
         }
     }
@@ -1041,6 +1521,18 @@ impl ReaderApp {
         let mut autoscroll: Option<f32> = None;
         let old_scroll = self.scroll_y;
 
+        // 正在朗读的句子（只在看的就是朗读那章时显示）
+        let aloud_span = self
+            .aloud
+            .as_ref()
+            .filter(|a| a.chapter == self.chapter)
+            .and_then(|a| a.sentences.get(a.cur))
+            .filter(|s| s.para != tts::TITLE)
+            .map(|s| (s.para, s.start..s.end));
+        let follow = self.aloud_follow && aloud_span.is_some() && !self.selecting && self.menu.is_none();
+        let mut follow_y: Option<f32> = None;
+        let mut first_visible: Option<usize> = None;
+
         let out = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme.background()))
             .show(ui, |ui| {
@@ -1102,11 +1594,31 @@ impl ReaderApp {
                                     }
                                 }
                                 let segs = notes::segments(text, &layers);
-                                let galley = ui.painter().layout_job(paragraph_job(text, settings, col, &segs));
+                                let reading_now = aloud_span.as_ref().filter(|(p, _)| *p == i).map(|(_, r)| {
+                                    let b = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
+                                    b(r.start)..b(r.end)
+                                });
+                                let job = paragraph_job(text, settings, col, &segs, reading_now.clone());
+                                let galley = ui.painter().layout_job(job);
                                 let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
                                 ui.painter().galley(rect.min, galley.clone(), theme.text());
                                 if jump == Some(i) {
                                     jump_y = Some(rect.top() - content_top);
+                                }
+                                let clip = ui.clip_rect();
+                                if first_visible.is_none() && rect.bottom() > clip.top() {
+                                    first_visible = Some(i);
+                                }
+                                // 朗读到的句子不在屏幕里：滚过去
+                                if follow && let Some((_, r)) = aloud_span.as_ref().filter(|(p, _)| *p == i) {
+                                    let caret = |c: usize| {
+                                        galley.pos_from_cursor(egui::text::CCursor::new(c + indent)).translate(rect.min.to_vec2())
+                                    };
+                                    let (top, bottom) = (caret(r.start).top(), caret(r.end).bottom());
+                                    let lh = settings.font_size * settings.line_spacing;
+                                    if top < clip.top() + 4.0 || bottom > clip.bottom() - lh {
+                                        follow_y = Some(top - content_top);
+                                    }
                                 }
                                 laid.push((rect, galley));
                                 lens.push(len);
@@ -1256,6 +1768,16 @@ impl ReaderApp {
             self.pending_scroll = Some((y - self.viewport_h * 0.33).max(0.0));
             ui.ctx().request_repaint();
         }
+        if follow {
+            self.aloud_follow = false;
+            if let Some(y) = follow_y {
+                self.pending_scroll = Some((y - self.viewport_h * 0.25).max(0.0));
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(i) = first_visible {
+            self.first_visible = i;
+        }
 
         match nav {
             Some(1) => self.next_chapter(),
@@ -1383,6 +1905,7 @@ impl ReaderApp {
         let mut open = self.show_settings;
         let mut reopen: Option<Encoding> = None;
         let mut pick_font = false;
+        let mut open_tts = false;
         egui::Window::new("阅读设置")
             .open(&mut open)
             .collapsible(false)
@@ -1538,13 +2061,17 @@ impl ReaderApp {
                 });
 
                 ui.add_space(8.0);
+                if ui.button("🔊 朗读声音…").on_hover_text("选择朗读用的声音、语速").clicked() {
+                    open_tts = true;
+                }
                 ui.collapsing("键盘快捷键", |ui| {
                     for (k, v) in [
                         ("空格 / PageDown", "向下翻一屏（到章末自动进入下一章）"),
                         ("Shift+空格 / PageUp", "向上翻一屏"),
                         ("← / →", "上一章 / 下一章"),
                         ("↑ / ↓", "小幅滚动"),
-                        ("拖动鼠标", "选中文字（可划线、写笔记、复制）"),
+                        ("拖动鼠标", "选中文字（可划线、写笔记、复制、从这里朗读）"),
+                        ("空格（朗读时）", "暂停 / 继续朗读"),
                         ("Ctrl/⌘ + C", "复制选中的文字"),
                         ("Ctrl/⌘ + F", "全书搜索"),
                         ("Ctrl/⌘ + O", "打开文件"),
@@ -1565,6 +2092,9 @@ impl ReaderApp {
                 }
             });
         self.show_settings = open;
+        if open_tts {
+            self.show_tts_settings = true;
+        }
 
         if pick_font
             && let Some(path) = rfd::FileDialog::new()
@@ -1585,6 +2115,159 @@ impl ReaderApp {
             let path = book.path.clone();
             self.sync_progress();
             self.open(ctx, path, Some(enc));
+        }
+    }
+
+    fn tts_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_tts_settings;
+        egui::Window::new("朗读声音")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(400.0)
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -96.0])
+            .show(ctx, |ui| self.tts_settings(ui, ctx));
+        self.show_tts_settings = open;
+    }
+
+    fn tts_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut fetch = false;
+        let mut trial = false;
+        let src_before = self.tts_cfg.source;
+        let cfg = &mut self.tts_cfg;
+        egui::Grid::new("tts-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+            ui.label("声音来源");
+            egui::ComboBox::from_id_salt("tts-source")
+                .selected_text(cfg.source.label())
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for s in Source::ALL {
+                        ui.selectable_value(&mut cfg.source, s, s.label());
+                    }
+                });
+            ui.end_row();
+
+            let src = cfg.source;
+            let d = src.defaults();
+            let field = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str, secret: bool| {
+                ui.label(label);
+                ui.add(egui::TextEdit::singleline(v).hint_text(hint).password(secret).desired_width(240.0));
+                ui.end_row();
+            };
+            let c = cfg.get_mut(src);
+            match src {
+                Source::OpenAi => {
+                    field(ui, "接口地址", &mut c.base, &d.base, false);
+                    field(ui, "API Key", &mut c.key, "sk-…", true);
+                    field(ui, "模型", &mut c.model, &d.model, false);
+                }
+                Source::Azure => {
+                    field(ui, "地区", &mut c.region, &d.region, false);
+                    field(ui, "Key", &mut c.key, "Azure 语音资源的密钥", true);
+                }
+                Source::MiniMax => {
+                    field(ui, "接口地址", &mut c.base, "https://api.minimax.cn（海外用 api.minimax.io）", false);
+                    field(ui, "API Key", &mut c.key, "", true);
+                    field(ui, "模型", &mut c.model, &d.model, false);
+                }
+                Source::Volc => {
+                    field(ui, "API Key", &mut c.key, "火山引擎控制台里的 API Key", true);
+                    ui.label("资源 ID");
+                    let cur = c.filled(src).resource;
+                    egui::ComboBox::from_id_salt("tts-resource").selected_text(cur.clone()).width(240.0).show_ui(ui, |ui| {
+                        for (id, label) in [("seed-tts-2.0", "seed-tts-2.0（豆包语音 2.0）"), ("seed-tts-1.0", "seed-tts-1.0（豆包语音 1.0）")] {
+                            if ui.selectable_label(cur == id, label).clicked() {
+                                c.resource = id.into();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+                Source::System | Source::Edge => {}
+            }
+
+            ui.label("音色");
+            ui.vertical(|ui| {
+                let list = match &self.voice_list {
+                    Some((s, l)) if *s == src => l.clone(),
+                    _ => tts::providers::builtin_voices(src, c),
+                };
+                let current = c.filled(src).voice;
+                let shown = list.iter().find(|v| v.id == current).map_or_else(
+                    || if current.is_empty() { "系统默认".to_string() } else { current.clone() },
+                    |v| v.name.clone(),
+                );
+                egui::ComboBox::from_id_salt("tts-voice").selected_text(shown).width(240.0).height(360.0).show_ui(ui, |ui| {
+                    if src == Source::System && ui.selectable_label(c.voice.is_empty(), "系统默认").clicked() {
+                        c.voice.clear();
+                    }
+                    for v in &list {
+                        if ui.selectable_label(current == v.id, &v.name).on_hover_text(&v.id).clicked() {
+                            c.voice = v.id.clone();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut c.voice).hint_text("或者直接填音色 ID").desired_width(170.0));
+                    if matches!(src, Source::System | Source::Azure | Source::MiniMax) {
+                        if self.voices_rx.is_some() {
+                            ui.spinner();
+                        } else if ui.button("获取列表").on_hover_text("从服务商拉取全部可用音色").clicked() {
+                            fetch = true;
+                        }
+                    }
+                });
+                if let Some(m) = &self.voices_msg {
+                    ui.label(RichText::new(m).color(ui.visuals().warn_fg_color));
+                }
+            });
+            ui.end_row();
+
+            ui.label("语速");
+            let mut sp = cfg.speed();
+            if ui.add(egui::Slider::new(&mut sp, 0.5..=2.0).step_by(0.05).suffix("×")).changed() {
+                cfg.speed = sp;
+            }
+            ui.end_row();
+
+            if src != Source::System {
+                ui.label("出错时");
+                ui.checkbox(&mut cfg.fallback, "改用系统声音接着读");
+                ui.end_row();
+            }
+
+            ui.label("");
+            ui.horizontal(|ui| {
+                if ui.button("▶ 试听").clicked() {
+                    trial = true;
+                }
+                if let Some(m) = &self.trial_msg {
+                    ui.label(RichText::new(m).weak());
+                }
+            });
+            ui.end_row();
+        });
+        let note = match self.tts_cfg.source {
+            Source::System => "用电脑自带的朗读声音，不用联网。",
+            s if s != Source::Edge && self.tts_cfg.get(s).key.trim().is_empty() => "还没填 Key：AI 声音要先到服务商那里开通并拿到 Key。没填时会改用系统声音朗读。",
+            Source::Edge => "微软 Edge 浏览器的在线朗读，免费，需要联网；不是官方公开接口，偶尔可能用不了。",
+            _ => "AI 声音按字数向服务商付费。Key 只保存在这台电脑上，只发给对应的服务商。",
+        };
+        ui.label(RichText::new(note).weak());
+
+        let src = self.tts_cfg.source;
+        if src != src_before {
+            self.voices_msg = None;
+            self.trial_msg = None;
+        }
+        // 系统声音的列表在本机，打开时自动读一次
+        let have = self.voice_list.as_ref().is_some_and(|(s, _)| *s == src);
+        if (fetch || (src == Source::System && !have && self.voices_msg.is_none())) && self.voices_rx.is_none() {
+            self.fetch_voices(ctx, src);
+        }
+        if trial {
+            self.flush_tts_cfg();
+            self.trial(ctx);
         }
     }
 
@@ -1629,6 +2312,9 @@ impl ReaderApp {
                             }
                         } else if ui.button("删除划线").clicked() {
                             act = Some(MenuAct::Delete);
+                        }
+                        if ui.button("🔊 从这里朗读").clicked() {
+                            act = Some(MenuAct::Read);
                         }
                     });
                 });
@@ -1677,6 +2363,14 @@ impl ReaderApp {
                 self.save_notes();
             }
             (MenuAct::Delete, None) => {}
+            (MenuAct::Read, _) => {
+                let from = match hid {
+                    Some(id) => self.notes.highlights.iter().find(|h| h.id == id).map(|h| h.anchor.start),
+                    None => self.sel_range().map(|(a, _)| a),
+                };
+                self.sel = None;
+                self.start_aloud(ctx, self.chapter, from);
+            }
         }
     }
 
@@ -1821,6 +2515,9 @@ impl eframe::App for ReaderApp {
         self.toolbar(ui);
         if self.view == View::Read && self.book.is_some() {
             self.status_bar(ui);
+            if self.aloud.is_some() {
+                self.aloud_bar(ui);
+            }
             if self.show_toc {
                 self.toc_panel(ui);
             }
@@ -1835,6 +2532,7 @@ impl eframe::App for ReaderApp {
             self.shelf(ui);
         }
         self.settings_window(&ctx);
+        self.tts_window(&ctx);
         self.note_editor(&ctx);
         self.overlays(&ctx);
         self.sync_progress();
@@ -1848,10 +2546,18 @@ impl eframe::App for ReaderApp {
     fn on_exit(&mut self) {
         self.sync_progress();
         self.persist(true);
+        self.flush_tts_cfg();
     }
 }
 
-fn paragraph_job(text: &str, s: &Settings, width: f32, segs: &[(Range<usize>, Option<Color32>)]) -> LayoutJob {
+/// 排一段。`reading` 是正在朗读的字节区间，加下划线和淡底色。
+fn paragraph_job(
+    text: &str,
+    s: &Settings,
+    width: f32,
+    segs: &[(Range<usize>, Option<Color32>)],
+    reading: Option<Range<usize>>,
+) -> LayoutJob {
     let fmt = TextFormat {
         font_id: FontId::new(s.font_size, FontFamily::Name(READER_FAMILY.into())),
         color: s.theme.text(),
@@ -1864,12 +2570,36 @@ fn paragraph_job(text: &str, s: &Settings, width: f32, segs: &[(Range<usize>, Op
     if s.indent {
         job.append("\u{3000}\u{3000}", 0.0, fmt.clone());
     }
+    let accent = Color32::from_rgb(0xE0, 0x7A, 0x2E);
+    let tint = if s.theme.dark() {
+        Color32::from_rgba_unmultiplied(0xE0, 0x7A, 0x2E, 0x38)
+    } else {
+        Color32::from_rgba_unmultiplied(0xE0, 0x7A, 0x2E, 0x26)
+    };
     for (r, bg) in segs {
-        let mut f = fmt.clone();
-        if let Some(c) = bg {
-            f.background = *c;
+        // 按朗读区间再切开
+        let mut cuts = vec![r.start, r.end];
+        if let Some(u) = &reading {
+            for c in [u.start, u.end] {
+                if r.start < c && c < r.end {
+                    cuts.push(c);
+                }
+            }
         }
-        job.append(&text[r.clone()], 0.0, f);
+        cuts.sort_unstable();
+        for w in cuts.windows(2) {
+            let mut f = fmt.clone();
+            if let Some(c) = bg {
+                f.background = *c;
+            }
+            if reading.as_ref().is_some_and(|u| u.start <= w[0] && w[1] <= u.end) {
+                f.underline = Stroke::new(2.0, accent);
+                if bg.is_none() {
+                    f.background = tint;
+                }
+            }
+            job.append(&text[w[0]..w[1]], 0.0, f);
+        }
     }
     job
 }

@@ -13,4 +13,4 @@
 - **macOS**：打开 dmg，把「小说阅读器」拖进「应用程序」。双击打开时如果提示“无法验证开发者”，到 **系统设置 → 隐私与安全性**，在下方点 **仍要打开**。
   （或者在终端运行：`xattr -dr com.apple.quarantine /Applications/小说阅读器.app`）
 - **Windows**：解压后双击「小说阅读器.exe」。如果出现“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**。
-- **Linux**：解压后运行 `./novel-reader`。
+- **Linux**：解压后运行 `./novel-reader`。想用「系统声音」朗读的话，先装 espeak-ng（如 `sudo apt install espeak-ng`）；Edge 和 AI 声音不需要。

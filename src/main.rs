@@ -5,6 +5,7 @@ mod app;
 mod apple_books;
 mod book;
 mod clean;
+mod dict;
 mod fonts;
 mod notes;
 mod state;

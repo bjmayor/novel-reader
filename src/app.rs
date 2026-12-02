@@ -13,6 +13,7 @@ use eframe::egui::{
 
 use crate::apple_books;
 use crate::book::{Book, Encoding, Hit, LoadOptions, MAX_HITS};
+use crate::dict;
 use crate::epub::{self, is_epub};
 use crate::pdf::{self, OpenError};
 use crate::clean::ZhConvert;
@@ -77,6 +78,14 @@ enum MenuAct {
     Copy,
     Delete,
     Read,
+    Lookup,
+}
+
+/// 查词典的小窗：位置、查的词、结果（None = 没查到）。
+struct DictPopup {
+    pos: Pos2,
+    term: String,
+    entry: Option<dict::Entry>,
 }
 
 /// 正在朗读的一章。
@@ -207,6 +216,7 @@ pub struct ReaderApp {
     shelf_filter: String,
     /// 双语对照
     bi: Bilingual,
+    dict: Option<DictPopup>,
 
     // 朗读
     tts_cfg: TtsConfig,
@@ -303,6 +313,7 @@ impl ReaderApp {
             import: None,
             shelf_filter: String::new(),
             bi: Bilingual::new(),
+            dict: None,
             tts_cfg: tts_cfg.clone(),
             tts_written: tts_cfg.clone(),
             tts_sent: tts_cfg.clone(),
@@ -1037,7 +1048,9 @@ impl ReaderApp {
             self.set_fullscreen(ctx, !self.fullscreen);
         }
         if esc {
-            if self.menu.is_some() || self.sel.is_some() {
+            if self.dict.is_some() {
+                self.dict = None;
+            } else if self.menu.is_some() || self.sel.is_some() {
                 self.menu = None;
                 self.sel = None;
             } else if self.fullscreen {
@@ -1690,6 +1703,9 @@ impl ReaderApp {
         let mut sel_chapter: Option<usize> = None;
         let mut selecting_update: Option<bool> = None;
         let mut menu_update: Option<Option<Menu>> = None;
+        let mut dict_update: Option<DictPopup> = None;
+        // 译文的位置和排版（点译文里的词查词典）
+        let mut trans_laid: Vec<(Rect, Arc<Galley>)> = Vec::new();
         let mut autoscroll: Option<f32> = None;
         let old_scroll = self.scroll_y;
 
@@ -1821,7 +1837,10 @@ impl ReaderApp {
                                         job.append(t, 0.0, tf);
                                         let g = ui.painter().layout_job(job);
                                         let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
-                                        ui.painter().galley(r.min, g, theme.text());
+                                        ui.painter().galley(r.min, g.clone(), theme.text());
+                                        if alpha > 0.5 {
+                                            trans_laid.push((r, g));
+                                        }
                                     }
                                 }
                             }
@@ -1890,7 +1909,31 @@ impl ReaderApp {
                                         _ => sel_update = Some(None),
                                     }
                                 }
-                                if resp.clicked() {
+                                // 查词典：单击译文里的词，或双击原文里的词
+                                let word_at = |p: Pos2| -> Option<(String, Option<dict::Entry>)> {
+                                    if let Some((r, g)) = trans_laid.iter().find(|(r, _)| r.expand(2.0).contains(p)) {
+                                        let i = g.cursor_from_pos(p - r.min).index.0;
+                                        let e = dict::lookup_at(g.text(), i)?;
+                                        return Some((e.term.clone(), Some(e)));
+                                    }
+                                    None
+                                };
+                                if dict::available()
+                                    && resp.clicked()
+                                    && let Some(p) = resp.interact_pointer_pos()
+                                    && let Some((term, entry)) = word_at(p)
+                                {
+                                    dict_update = Some(DictPopup { pos: p, term, entry });
+                                } else if dict::available()
+                                    && resp.double_clicked()
+                                    && let Some(p) = resp.interact_pointer_pos()
+                                    && let Some(t) = at(p)
+                                    && let Some(e) = dict::lookup_at(&book.text[self.paras[t.para].clone()], t.ch)
+                                {
+                                    sel_update = Some(None);
+                                    menu_update = Some(None);
+                                    dict_update = Some(DictPopup { pos: p, term: e.term.clone(), entry: Some(e) });
+                                } else if resp.clicked() {
                                     let p = resp.interact_pointer_pos();
                                     sel_update = Some(None);
                                     menu_update = Some(
@@ -1958,6 +2001,9 @@ impl ReaderApp {
         }
         if let Some(s) = selecting_update {
             self.selecting = s;
+        }
+        if let Some(d) = dict_update {
+            self.dict = Some(d);
         }
         if let Some(m) = menu_update {
             self.menu = m;
@@ -2727,6 +2773,9 @@ impl ReaderApp {
                         if ui.button("🔊 从这里朗读").clicked() {
                             act = Some(MenuAct::Read);
                         }
+                        if hid.is_none() && dict::available() && ui.button("📖 查词典").clicked() {
+                            act = Some(MenuAct::Lookup);
+                        }
                     });
                 });
             });
@@ -2785,6 +2834,72 @@ impl ReaderApp {
                 self.sel = None;
                 self.start_aloud(ctx, chapter, from);
             }
+            (MenuAct::Lookup, _) => {
+                if let Some(t) = self.copy_text() {
+                    let term: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.dict = Some(DictPopup { pos, entry: dict::lookup(&term), term });
+                }
+            }
+        }
+    }
+
+    /// 查词典的小窗。
+    fn dict_popup(&mut self, ctx: &egui::Context) {
+        let Some(d) = &self.dict else { return };
+        let mut close = false;
+        let shown = egui::Area::new(Id::unique("dict-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(d.pos + Vec2::new(0.0, 14.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(12.0).show(ui, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&d.term).size(18.0).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("关闭（Esc）").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    match &d.entry {
+                        None => {
+                            ui.label(RichText::new("词典里没有查到这个词。").weak());
+                        }
+                        Some(e) => {
+                            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                                for (i, line) in e.lines.iter().enumerate() {
+                                    if i == 0 {
+                                        ui.label(RichText::new(line).strong());
+                                    } else if line.starts_with('▸') {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add_space(14.0);
+                                            ui.label(RichText::new(line).weak());
+                                        });
+                                    } else {
+                                        ui.label(line);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if ui.small_button("在“词典”App 里打开").on_hover_text("看完整词条、换别的词典").clicked() {
+                        let url: String = d
+                            .term
+                            .bytes()
+                            .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+                            .collect();
+                        let _ = std::process::Command::new("open").arg(format!("dict://{url}")).spawn();
+                    }
+                });
+            });
+        // 点小窗外面就关掉（点正文另一个词会直接换成新的词）
+        let outside = ctx.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !shown.response.rect.contains(p))
+        });
+        if close || outside {
+            self.dict = None;
         }
     }
 
@@ -2994,6 +3109,7 @@ impl eframe::App for ReaderApp {
             self.bilingual_banner(ui);
             self.reading(ui);
             self.popups(&ctx);
+            self.dict_popup(&ctx);
         } else {
             self.shelf(ui);
         }

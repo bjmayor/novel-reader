@@ -63,6 +63,19 @@ cp "$PDFIUM/libpdfium.dylib" "$APP/Contents/Frameworks/"
 cp -R "$PDFIUM/PDFium-licenses" "$APP/Contents/Resources/"
 rm -rf "$PDFIUM"
 
+# 运行一个命令，超过 $1 秒还没结束就结束它（macOS 没有自带 timeout 命令）
+with_timeout() {
+  local secs=$1; shift
+  "$@" &
+  local pid=$!
+  ( sleep "$secs" && kill "$pid" 2>/dev/null ) &
+  local watcher=$!
+  local rc=0
+  wait "$pid" || rc=$?
+  kill "$watcher" 2>/dev/null || true
+  return "$rc"
+}
+
 DMG="$DIST/novel-reader-$VERSION-macos-universal.dmg"
 IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)}"
 
@@ -88,9 +101,19 @@ rm -rf "$STAGE"
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG"
   if [ -n "${NOTARY_KEY:-}" ] && [ "${NOTARIZE:-1}" != 0 ]; then
-    echo "提交苹果公证（通常几分钟）…"
-    xcrun notarytool submit "$DMG" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait --timeout 30m \
-      | tee "$DIST/notary.log"
+    # 上传偶尔会卡住不动（GitHub 的 macOS 机器上遇到过 45 分钟没反应）：
+    # 不用 S3 加速，超过 20 分钟就结束它重来，最多 3 次
+    for attempt in 1 2 3; do
+      echo "提交苹果公证（第 $attempt 次，通常几分钟）…"
+      rc=0
+      with_timeout 1200 xcrun notarytool submit "$DMG" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" \
+        --no-s3-acceleration --wait --timeout 15m > "$DIST/notary.log" 2>&1 || rc=$?
+      cat "$DIST/notary.log"
+      if grep -q "status: Accepted" "$DIST/notary.log"; then break; fi
+      # 苹果明确拒绝（Invalid）就别重试了
+      if grep -q "status: Invalid" "$DIST/notary.log"; then break; fi
+      echo "（这次没成功，退出码 $rc）"
+    done
     grep -q "status: Accepted" "$DIST/notary.log" || { echo "❌ 公证没通过，详情见 $DIST/notary.log"; exit 1; }
     # 公证结果钉进 dmg 和 dist 里的 app（离线也能通过检查）
     xcrun stapler staple "$DMG"

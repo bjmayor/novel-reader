@@ -12,15 +12,34 @@ use serde_json::{Value, json};
 
 use super::{Source, SourceCfg, TtsConfig, TtsError, speed_percent};
 
-/// 音色：id 用于请求，name 给人看。
+/// 音色：id 用于请求，name 给人看；`en` 表示英文音色。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Voice {
     pub id: String,
     pub name: String,
+    pub en: bool,
 }
 
 fn v(id: &str, name: &str) -> Voice {
-    Voice { id: id.into(), name: name.into() }
+    Voice { id: id.into(), name: name.into(), en: id.starts_with("en-") }
+}
+
+/// 不联网也能列出的英文音色（系统声音要读本机列表）。
+pub fn builtin_voices_en(src: Source) -> Vec<Voice> {
+    match src {
+        Source::Edge | Source::Azure => vec![
+            v("en-US-AvaNeural", "Ava（女，美国）"),
+            v("en-US-AndrewNeural", "Andrew（男，美国）"),
+            v("en-US-EmmaNeural", "Emma（女，美国）"),
+            v("en-US-BrianNeural", "Brian（男，美国）"),
+            v("en-US-JennyNeural", "Jenny（女，美国）"),
+            v("en-US-GuyNeural", "Guy（男，美国）"),
+            v("en-GB-SoniaNeural", "Sonia（女，英国）"),
+            v("en-GB-RyanNeural", "Ryan（男，英国）"),
+            v("en-AU-NatashaNeural", "Natasha（女，澳大利亚）"),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 /// 不联网也能列出的推荐音色。
@@ -118,7 +137,11 @@ impl Synth {
     }
 
     pub fn synthesize(&mut self, cfg: &TtsConfig, src: Source, text: &str) -> Result<Vec<u8>, TtsError> {
-        let c = cfg.get(src).filled(src);
+        let mut c = cfg.get(src).filled(src);
+        // 英文句子用英文音色（中文音色读英文有口音）
+        if super::is_english(text) {
+            c.voice = std::mem::take(&mut c.voice_en);
+        }
         let speed = cfg.speed();
         match src {
             Source::System => system::synthesize(&c.voice, text, speed),
@@ -382,7 +405,7 @@ pub fn azure_voices(body: &[u8]) -> Result<Vec<Voice>, TtsError> {
     let list: Vec<Value> = serde_json::from_slice(body).map_err(|e| TtsError::Other(format!("音色列表看不懂：{e}")))?;
     Ok(list
         .iter()
-        .filter(|x| x["Locale"].as_str().is_some_and(|l| l.starts_with("zh") || l.starts_with("yue") || l.starts_with("wuu")))
+        .filter(|x| x["Locale"].as_str().is_some_and(|l| ["zh", "yue", "wuu", "en-"].iter().any(|p| l.starts_with(p))))
         .filter_map(|x| {
             let id = x["ShortName"].as_str()?;
             let name = x["LocalName"].as_str().unwrap_or(id);
@@ -604,7 +627,7 @@ pub mod system {
         Ok(String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|l| l.trim().split_once('|'))
-            .map(|(n, c)| v(n, &format!("{n}（{c}）")))
+            .map(|(n, c)| Voice { en: c.starts_with("en"), ..v(n, &format!("{n}（{c}）")) })
             .collect())
     }
 
@@ -629,10 +652,10 @@ pub mod system {
 
     #[cfg(not(any(target_os = "macos", windows)))]
     pub fn voices() -> Result<Vec<Voice>, TtsError> {
-        Ok(vec![v("cmn", "普通话"), v("yue", "粤语")])
+        Ok(vec![v("cmn", "普通话"), v("yue", "粤语"), v("en-us", "英语（美国）"), v("en-gb", "英语（英国）")])
     }
 
-    /// 解析 `say -v ?`：`名字   zh_CN    # 示例句`，只留中文。
+    /// 解析 `say -v ?`：`名字   zh_CN    # 示例句`，只留中文和英文。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn parse_say_voices(out: &str) -> Vec<Voice> {
         out.lines()
@@ -642,9 +665,10 @@ pub mod system {
                 let (name, locale) = head.rsplit_once(char::is_whitespace)?;
                 let (name, locale) = (name.trim(), locale.trim());
                 let zh = locale.starts_with("zh") || locale.starts_with("yue");
+                let en = locale.starts_with("en_");
                 // “Eddy (中文（中国大陆）)” → “Eddy（普通话）”
                 let short = name.split_once(" (").map_or(name, |(n, _)| n);
-                (zh && !name.is_empty()).then(|| v(name, &format!("{short}（{}）", locale_label(locale))))
+                ((zh || en) && !name.is_empty()).then(|| Voice { en, ..v(name, &format!("{short}（{}）", locale_label(locale))) })
             })
             .collect()
     }
@@ -654,6 +678,12 @@ pub mod system {
             "zh_CN" => "普通话",
             "zh_TW" => "台湾",
             "zh_HK" => "粤语",
+            "en_US" => "美国",
+            "en_GB" => "英国",
+            "en_AU" => "澳大利亚",
+            "en_IE" => "爱尔兰",
+            "en_IN" => "印度",
+            "en_ZA" => "南非",
             _ => l,
         }
     }
@@ -691,7 +721,7 @@ mod tests {
         assert!(ssml.contains("<voice name='zh-CN-YunxiNeural'><prosody rate='-20%'>他说&lt;走&gt;</prosody>"));
         let list = r#"[{"ShortName":"zh-CN-XiaoxiaoNeural","LocalName":"晓晓","Gender":"Female","Locale":"zh-CN"},
                         {"ShortName":"en-US-AvaNeural","LocalName":"Ava","Gender":"Female","Locale":"en-US"}]"#.as_bytes();
-        assert_eq!(azure_voices(list).unwrap(), vec![v("zh-CN-XiaoxiaoNeural", "晓晓（女，zh-CN）")]);
+        assert_eq!(azure_voices(list).unwrap(), vec![v("zh-CN-XiaoxiaoNeural", "晓晓（女，zh-CN）"), v("en-US-AvaNeural", "Ava（女，en-US）")]);
     }
 
     #[test]
@@ -770,9 +800,10 @@ mod tests {
                    Meijia              zh_TW    # 你好，我叫美佳。\n\
                    Tingting            zh_CN    # 你好！我叫婷婷。\n";
         let v = system::parse_say_voices(out);
-        assert_eq!(v.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["Eddy (中文（中国大陆）)", "Meijia", "Tingting"]);
-        assert_eq!(v[2].name, "Tingting（普通话）");
-        assert_eq!(v[0].name, "Eddy（普通话）");
+        assert_eq!(v.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["Albert", "Eddy (中文（中国大陆）)", "Meijia", "Tingting"]);
+        assert_eq!(v[3].name, "Tingting（普通话）");
+        assert_eq!(v[1].name, "Eddy（普通话）");
+        assert_eq!((v[0].name.as_str(), v[0].en, v[1].en), ("Albert（美国）", true, false));
     }
 
     // 联网 / 调系统命令的测试：cargo test -- --ignored
@@ -782,6 +813,12 @@ mod tests {
         let cfg = TtsConfig::default();
         let a = Synth::new().synthesize(&cfg, Source::Edge, "花果山福地，水帘洞洞天。").unwrap();
         assert!(a.len() > 1000);
+        let mut s = Synth::new();
+        for v in builtin_voices_en(Source::Edge) {
+            let cfg = TtsConfig { edge: SourceCfg { voice_en: v.id.clone(), ..Default::default() }, ..Default::default() };
+            let a = s.synthesize(&cfg, Source::Edge, "It was the best of times.");
+            assert!(a.is_ok_and(|a| a.len() > 1000), "{}", v.id);
+        }
     }
 
     #[test]
@@ -789,6 +826,8 @@ mod tests {
     fn live_system() {
         let cfg = TtsConfig::default();
         let a = Synth::new().synthesize(&cfg, Source::System, "花果山福地，水帘洞洞天。").unwrap();
+        assert!(a.len() > 1000);
+        let a = Synth::new().synthesize(&cfg, Source::System, "It was the best of times.").unwrap();
         assert!(a.len() > 1000);
         println!("{:?}", voices(&cfg, Source::System).unwrap());
     }

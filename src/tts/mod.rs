@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 pub const TITLE: usize = usize::MAX;
 
 /// 一句话：所在段号 + 段内字符区间（不是字节）。
+/// `trans` 为真时读的是这段的译文（双语对照里段落下面那行），区间是译文里的字符区间。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sentence {
     pub para: usize,
     pub start: usize,
     pub end: usize,
     pub text: String,
+    pub trans: bool,
 }
 
 const ENDS: &[char] = &['。', '！', '？', '!', '?', '…'];
@@ -34,11 +36,45 @@ fn has_word(s: &str) -> bool {
     s.chars().any(char::is_alphanumeric)
 }
 
+/// 中日韩文字（汉字、假名、谚文）。
+pub fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xAC00..=0xD7AF | 0x20000..=0x2FFFF)
+}
+
+/// 英文句子：有英文字母、没有中日韩文字。用来挑英文音色。
+pub fn is_english(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_alphabetic()) && !text.chars().any(is_cjk)
+}
+
+/// 英文句号后面不断句的缩写。
+const ABBR: &[&str] = &["mr", "mrs", "ms", "dr", "st", "jr", "sr", "vs", "etc", "prof", "mt", "no", "vol", "ch", "e.g", "i.e", "a.m", "p.m"];
+
+/// `chars[i]` 是英文句号，并且是一句话的结尾（后面是空白或结尾，前面不是缩写或姓名首字母）。
+fn period_ends(chars: &[char], i: usize) -> bool {
+    if chars[i] != '.' {
+        return false;
+    }
+    let mut j = i + 1;
+    while j < chars.len() && (chars[j] == '.' || CLOSERS.contains(&chars[j])) {
+        j += 1;
+    }
+    if j < chars.len() && !chars[j].is_whitespace() {
+        return false; // 3.14、a.m、网址
+    }
+    let mut k = i;
+    while k > 0 && (chars[k - 1].is_alphanumeric() || chars[k - 1] == '.') {
+        k -= 1;
+    }
+    let word: String = chars[k..i].iter().collect::<String>().to_lowercase();
+    let initial = word.chars().count() == 1 && chars[k].is_uppercase();
+    !(initial || ABBR.contains(&word.as_str()))
+}
+
 /// 把标题和正文段落切成一句一句。纯标点的片段（如“……”）并入前一句。
 pub fn split(title: &str, paras: &[&str]) -> Vec<Sentence> {
     let mut out: Vec<Sentence> = Vec::new();
     if has_word(title) {
-        out.push(Sentence { para: TITLE, start: 0, end: title.chars().count(), text: title.trim().to_string() });
+        out.push(Sentence { para: TITLE, start: 0, end: title.chars().count(), text: title.trim().to_string(), trans: false });
     }
     for (p, text) in paras.iter().enumerate() {
         let chars: Vec<char> = text.chars().collect();
@@ -55,7 +91,7 @@ pub fn split(title: &str, paras: &[&str]) -> Vec<Sentence> {
             }
             let t: String = chars[s..e].iter().collect();
             if has_word(&t) {
-                out.push(Sentence { para: p, start: s, end: e, text: t });
+                out.push(Sentence { para: p, start: s, end: e, text: t, trans: false });
             } else if let Some(prev) = out.last_mut().filter(|x| x.para == p) {
                 prev.text.extend(&chars[prev.end..e]);
                 prev.end = e;
@@ -65,8 +101,8 @@ pub fn split(title: &str, paras: &[&str]) -> Vec<Sentence> {
         while i < chars.len() {
             let c = chars[i];
             i += 1;
-            let cut = if ENDS.contains(&c) {
-                while i < chars.len() && ENDS.contains(&chars[i]) {
+            let cut = if ENDS.contains(&c) || period_ends(&chars, i - 1) {
+                while i < chars.len() && (ENDS.contains(&chars[i]) || chars[i] == '.') {
                     i += 1;
                 }
                 while i < chars.len() && CLOSERS.contains(&chars[i]) {
@@ -131,15 +167,31 @@ impl Source {
     pub fn defaults(self) -> SourceCfg {
         let s = |x: &str| x.to_string();
         match self {
-            Source::System => SourceCfg { voice: s(if cfg!(target_os = "linux") { "cmn" } else { "" }), ..Default::default() },
-            Source::Edge => SourceCfg { voice: s("zh-CN-XiaoxiaoNeural"), ..Default::default() },
+            Source::System => SourceCfg {
+                voice: s(if cfg!(target_os = "linux") { "cmn" } else { "" }),
+                // Windows 的英文声音各版本不一样，用系统默认
+                voice_en: s(if cfg!(target_os = "macos") {
+                    "Samantha"
+                } else if cfg!(target_os = "linux") {
+                    "en-us"
+                } else {
+                    ""
+                }),
+                ..Default::default()
+            },
+            Source::Edge => SourceCfg { voice: s("zh-CN-XiaoxiaoNeural"), voice_en: s("en-US-AvaNeural"), ..Default::default() },
             Source::OpenAi => SourceCfg {
                 base: s("https://api.siliconflow.cn/v1"),
                 model: s("FunAudioLLM/CosyVoice2-0.5B"),
                 voice: s("FunAudioLLM/CosyVoice2-0.5B:anna"),
                 ..Default::default()
             },
-            Source::Azure => SourceCfg { region: s("eastasia"), voice: s("zh-CN-XiaoxiaoNeural"), ..Default::default() },
+            Source::Azure => SourceCfg {
+                region: s("eastasia"),
+                voice: s("zh-CN-XiaoxiaoNeural"),
+                voice_en: s("en-US-AvaNeural"),
+                ..Default::default()
+            },
             Source::MiniMax => SourceCfg {
                 base: s("https://api.minimax.cn"),
                 model: s("speech-2.8-turbo"),
@@ -165,6 +217,8 @@ pub struct SourceCfg {
     pub model: String,
     pub resource: String,
     pub voice: String,
+    /// 读英文句子用的音色；空着用默认（系统和 Edge 有英文默认音色，其他家和中文音色一样）
+    pub voice_en: String,
 }
 
 impl SourceCfg {
@@ -178,6 +232,7 @@ impl SourceCfg {
             region: pick(&self.region, d.region),
             model: pick(&self.model, d.model),
             resource: pick(&self.resource, d.resource),
+            voice_en: pick(&self.voice_en, pick(&d.voice_en, pick(&self.voice, d.voice.clone()))),
             voice: pick(&self.voice, d.voice),
         }
     }
@@ -366,6 +421,21 @@ mod tests {
         assert_eq!(partial.source, Source::Volc);
         assert_eq!(partial.speed(), 2.0);
         assert!(partial.fallback);
+    }
+
+    #[test]
+    fn english_sentences_and_voices() {
+        let s = split("", &["Mr. Holmes sat down. It was 3.14 a.m. in St. Mary's... \"Really?\" he said. J. R. R. Tolkien wrote it."]);
+        assert_eq!(texts(&s), ["Mr. Holmes sat down.", "It was 3.14 a.m. in St. Mary's...", "\"Really?\"", "he said.", "J. R. R. Tolkien wrote it."]);
+        assert!(is_english("He said: \"Go!\""));
+        assert!(!is_english("他说 OK。"));
+        assert!(!is_english("……"));
+        let f = SourceCfg::default().filled(Source::Edge);
+        assert_eq!((f.voice.as_str(), f.voice_en.as_str()), ("zh-CN-XiaoxiaoNeural", "en-US-AvaNeural"));
+        // 没有英文默认音色的：跟中文音色走
+        let c = SourceCfg { voice: "alloy".into(), ..Default::default() };
+        assert_eq!(c.filled(Source::OpenAi).voice_en, "alloy");
+        assert_eq!(SourceCfg::default().filled(Source::OpenAi).voice_en, "FunAudioLLM/CosyVoice2-0.5B:anna");
     }
 
     #[test]

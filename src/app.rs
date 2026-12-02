@@ -96,10 +96,16 @@ struct Aloud {
     cur: usize,
     status: AloudStatus,
     notice: Option<String>,
+    /// 只读英文
+    english: bool,
+    /// 从哪里开始读（等翻译时记下来，翻好了从这里开始）
+    from: Option<TextPos>,
 }
 
 #[derive(PartialEq)]
 enum AloudStatus {
+    /// 只读英文：先等本章的英文译文（已翻好, 总共）
+    Translating(usize, usize),
     Waiting,
     Playing,
     Paused,
@@ -116,6 +122,7 @@ enum Sleep {
 
 const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 const TRIAL_TEXT: &str = "这是朗读试听。花果山福地，水帘洞洞天。";
+const TRIAL_TEXT_EN: &str = "This is a voice preview. It was the best of times, it was the worst of times.";
 
 /// 正在编辑的笔记；id 为 None 表示从当前选区新建划线。
 struct NoteEdit {
@@ -514,14 +521,35 @@ impl ReaderApp {
     /// 从某章某处开始读；`from` 为 None 时从章节标题读起。
     fn start_aloud(&mut self, ctx: &egui::Context, chapter: usize, from: Option<TextPos>) {
         let Some(book) = &self.book else { return };
-        // PDF 不读“第 N 页”；没有文字的页（插图、扫描页）跳过
+        let english = self.saved.settings.aloud_english && !book.pdf;
+        // PDF 不读“第 N 页”；没有文字的页（插图、扫描页）跳过。只读英文时没有英文的章也跳过
         let (mut chapter, mut from) = (chapter, from);
         let sentences = loop {
             let Some(ch) = book.chapters.get(chapter) else { break Vec::new() };
-            let paras = book.paragraphs(chapter);
-            let texts: Vec<&str> = paras.iter().map(|r| &book.text[r.clone()]).collect();
-            let s = tts::split(if book.pdf { "" } else { &ch.title }, &texts);
-            if !s.is_empty() || !book.pdf {
+            let s = if english {
+                match self.english_sentences(chapter, from.map_or(0, |p| p.para)) {
+                    Ok(s) => s,
+                    Err((done, total)) => {
+                        // 中文段落还没有英文译文：先翻译，翻好了再从头调用这里（见 poll_aloud）
+                        if let Some(n) = &self.narrator {
+                            n.send(Cmd::Stop);
+                        }
+                        let id = self.next_aloud_id;
+                        self.next_aloud_id += 1;
+                        let status = AloudStatus::Translating(done, total);
+                        self.aloud = Some(Aloud { id, chapter, sentences: Vec::new(), cur: 0, status, notice: None, english, from });
+                        self.aloud_follow = true;
+                        // 读的是译文，打开双语对照才看得到读到哪了
+                        self.saved.settings.bilingual = true;
+                        return;
+                    }
+                }
+            } else {
+                let paras = book.paragraphs(chapter);
+                let texts: Vec<&str> = paras.iter().map(|r| &book.text[r.clone()]).collect();
+                tts::split(if book.pdf { "" } else { &ch.title }, &texts)
+            };
+            if !s.is_empty() || !(book.pdf || english) {
                 break s;
             }
             chapter += 1;
@@ -530,14 +558,21 @@ impl ReaderApp {
         if sentences.is_empty() {
             if self.pdf.as_ref().is_some_and(|v| !v.info.has_text) {
                 self.error = Some("这个 PDF 是扫描的图片，里面没有文字，所以不能朗读。".into());
+            } else if english {
+                self.error = Some("从这里往后没有可以读的英文（翻译失败的段落会跳过）。".into());
             }
+            self.aloud = None;
             return;
         }
         let pdf = book.pdf;
+        // 读的是译文，打开双语对照才看得到读到哪了
+        if sentences.iter().any(|s| s.trans) {
+            self.saved.settings.bilingual = true;
+        }
         let start = from.map_or(0, |p| {
             sentences
                 .iter()
-                .position(|s| s.para != tts::TITLE && (s.para > p.para || (s.para == p.para && s.end > p.ch)))
+                .position(|s| s.para != tts::TITLE && (s.para > p.para || (s.para == p.para && (s.trans || s.end > p.ch))))
                 .unwrap_or(0)
         });
         let id = self.next_aloud_id;
@@ -547,7 +582,7 @@ impl ReaderApp {
         self.tts_sent = cfg.clone();
         let texts = sentences.iter().map(|s| if pdf { pdf::tidy(&s.text) } else { s.text.clone() }).collect();
         self.narrator(ctx).send(Cmd::Load { id, texts, start, cfg });
-        self.aloud = Some(Aloud { id, chapter, sentences, cur: start, status: AloudStatus::Waiting, notice: None });
+        self.aloud = Some(Aloud { id, chapter, sentences, cur: start, status: AloudStatus::Waiting, notice: None, english, from: None });
         self.aloud_follow = true;
     }
 
@@ -574,7 +609,20 @@ impl ReaderApp {
             self.start_aloud(ctx, self.chapter, from);
             return;
         };
+        // 还在等翻译：暂停就是不读了；翻译出错了：重试
+        if a.sentences.is_empty() {
+            match a.status {
+                AloudStatus::Failed(_) => {
+                    let (chapter, from) = (a.chapter, a.from);
+                    self.bi.reset();
+                    self.start_aloud(ctx, chapter, from);
+                }
+                _ => self.stop_aloud(),
+            }
+            return;
+        }
         let cmd = match a.status {
+            AloudStatus::Translating(..) => return,
             AloudStatus::Playing | AloudStatus::Waiting => {
                 a.status = AloudStatus::Paused;
                 Cmd::Pause
@@ -658,6 +706,41 @@ impl ReaderApp {
             }
         }
 
+        // 只读英文：等的译文翻好了就开始读；翻译出错就停下来提示
+        if let Some(a) = &self.aloud
+            && let AloudStatus::Translating(..) = a.status
+        {
+            let (chapter, from) = (a.chapter, a.from);
+            match self.english_sentences(chapter, from.map_or(0, |p| p.para)) {
+                Ok(_) => self.start_aloud(ctx, chapter, from),
+                Err(progress) => {
+                    let err = self.bi.error.as_ref().map(|e| format!("翻译出错：{}", e.message()));
+                    if let Some(a) = &mut self.aloud {
+                        a.status = match err {
+                            Some(m) => AloudStatus::Failed(m),
+                            None => AloudStatus::Translating(progress.0, progress.1),
+                        };
+                    }
+                }
+            }
+        }
+        // 切换了“只读英文”：从正在读的地方按新方式重新开始
+        let english = self.saved.settings.aloud_english && !self.is_pdf();
+        if let Some(a) = &self.aloud
+            && a.english != english
+        {
+            let from = match a.sentences.get(a.cur) {
+                Some(s) if s.para != tts::TITLE => Some(TextPos { para: s.para, ch: if s.trans { 0 } else { s.start } }),
+                Some(_) => None,
+                None => a.from,
+            };
+            let (chapter, paused) = (a.chapter, a.status == AloudStatus::Paused);
+            self.start_aloud(ctx, chapter, from);
+            if paused && self.aloud.as_ref().is_some_and(|a| !a.sentences.is_empty()) {
+                self.toggle_aloud(ctx);
+            }
+        }
+
         if let Sleep::At(t) = self.sleep {
             let now = Instant::now();
             if now >= t {
@@ -693,7 +776,7 @@ impl ReaderApp {
                 Ok((src, r)) => {
                     self.voices_rx = None;
                     match r {
-                        Ok(list) if list.is_empty() => self.voices_msg = Some("没有找到中文音色".into()),
+                        Ok(list) if list.is_empty() => self.voices_msg = Some("没有找到中文或英文音色".into()),
                         Ok(list) => {
                             self.voices_msg = None;
                             self.voice_list = Some((src, list));
@@ -742,13 +825,13 @@ impl ReaderApp {
         self.voices_msg = None;
     }
 
-    fn trial(&mut self, ctx: &egui::Context) {
+    fn trial(&mut self, ctx: &egui::Context, text: &str) {
         self.stop_aloud();
         let id = self.next_aloud_id;
         self.next_aloud_id += 1;
         let cfg = self.tts_cfg.clone();
         self.tts_sent = cfg.clone();
-        self.narrator(ctx).send(Cmd::Load { id, texts: vec![TRIAL_TEXT.into()], start: 0, cfg });
+        self.narrator(ctx).send(Cmd::Load { id, texts: vec![text.into()], start: 0, cfg });
         self.trial_id = Some(id);
         self.trial_msg = Some("正在合成…".into());
     }
@@ -1261,23 +1344,26 @@ impl ReaderApp {
         let Some(a) = &self.aloud else { return };
         let (cur, total, chapter) = (a.cur, a.sentences.len(), a.chapter);
         let status = match &a.status {
+            AloudStatus::Translating(d, t) => Some(format!("正在把{}翻成英文… {d}/{t}", if self.pdf.is_some() { "本页" } else { "本章" })),
             AloudStatus::Waiting => None,
             AloudStatus::Playing => Some(String::new()),
             AloudStatus::Paused => Some("已暂停".to_string()),
             AloudStatus::Failed(m) => Some(m.clone()),
         };
         let failed = matches!(a.status, AloudStatus::Failed(_));
+        let translating = matches!(a.status, AloudStatus::Translating(..));
         let paused = matches!(a.status, AloudStatus::Paused | AloudStatus::Failed(_));
         let notice = a.notice.clone();
         let other_chapter = match &self.pdf {
             Some(v) => !v.visible.contains(&chapter),
             None => chapter != self.chapter,
         };
-        let sentence_at = a.sentences.get(cur).map(|s| TextPos { para: s.para, ch: s.start });
+        let sentence_at = a.sentences.get(cur).map(|s| TextPos { para: s.para, ch: if s.trans { 0 } else { s.start } });
         let chapter_word = if self.pdf.is_some() { "本页" } else { "本章" };
         let chapter_title = self.book.as_ref().and_then(|b| b.chapters.get(chapter)).map(|c| c.title.clone()).unwrap_or_default();
         let src = self.tts_cfg.source;
-        let voice = self.tts_cfg.get(src).filled(src).voice;
+        let filled = self.tts_cfg.get(src).filled(src);
+        let voice = if a.english { filled.voice_en } else { filled.voice };
         let voice_name = self
             .voice_list
             .as_ref()
@@ -1285,8 +1371,11 @@ impl ReaderApp {
             .map(|(_, l)| l.clone())
             .unwrap_or_else(|| tts::providers::builtin_voices(src, self.tts_cfg.get(src)))
             .into_iter()
+            .chain(tts::providers::builtin_voices_en(src))
             .find(|v| v.id == voice)
             .map_or(voice, |v| v.name);
+        let mut english = self.saved.settings.aloud_english;
+        let can_english = self.pdf.is_none();
         let voice_name = if voice_name.is_empty() { "系统默认".to_string() } else { voice_name };
 
         #[derive(Clone, Copy)]
@@ -1349,10 +1438,19 @@ impl ReaderApp {
                     }
                 });
                 ui.separator();
+                if can_english {
+                    ui.toggle_value(&mut english, "只读英文")
+                        .on_hover_text("练听力：英文段落读原文，中文段落读它的英文译文（用双语对照的翻译），用英文音色读");
+                    ui.separator();
+                }
                 match &status {
                     None => {
                         ui.spinner();
                         ui.label(RichText::new("正在合成…").weak());
+                    }
+                    Some(m) if translating => {
+                        ui.spinner();
+                        ui.label(RichText::new(m).weak());
                     }
                     Some(m) if failed => {
                         ui.label(RichText::new(format!("⚠ {m}")).color(ui.visuals().error_fg_color));
@@ -1389,6 +1487,7 @@ impl ReaderApp {
         if speed != self.tts_cfg.speed() {
             self.tts_cfg.speed = speed;
         }
+        self.saved.settings.aloud_english = english;
         self.sleep = sleep;
         match act {
             Some(Act::Prev) => self.seek_aloud(&ctx, -1),
@@ -1716,7 +1815,7 @@ impl ReaderApp {
             .filter(|a| a.chapter == self.chapter)
             .and_then(|a| a.sentences.get(a.cur))
             .filter(|s| s.para != tts::TITLE)
-            .map(|s| (s.para, s.start..s.end));
+            .map(|s| (s.para, s.start..s.end, s.trans));
         let follow = self.aloud_follow && aloud_span.is_some() && !self.selecting && self.menu.is_none();
         let bi_tag = self.bilingual_on().then(|| self.bi.cfg.tag());
         let mut follow_y: Option<f32> = None;
@@ -1783,7 +1882,7 @@ impl ReaderApp {
                                     }
                                 }
                                 let segs = notes::segments(text, &layers);
-                                let reading_now = aloud_span.as_ref().filter(|(p, _)| *p == i).map(|(_, r)| {
+                                let reading_now = aloud_span.as_ref().filter(|(p, _, t)| *p == i && !*t).map(|(_, r, _)| {
                                     let b = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
                                     b(r.start)..b(r.end)
                                 });
@@ -1799,7 +1898,7 @@ impl ReaderApp {
                                     first_visible = Some(i);
                                 }
                                 // 朗读到的句子不在屏幕里：滚过去
-                                if follow && let Some((_, r)) = aloud_span.as_ref().filter(|(p, _)| *p == i) {
+                                if follow && let Some((_, r, _)) = aloud_span.as_ref().filter(|(p, _, t)| *p == i && !*t) {
                                     let caret = |c: usize| {
                                         galley.pos_from_cursor(egui::text::CCursor::new(c + indent)).translate(rect.min.to_vec2())
                                     };
@@ -1834,10 +1933,34 @@ impl ReaderApp {
                                         if settings.indent {
                                             job.append("\u{3000}\u{3000}", 0.0, tf.clone());
                                         }
-                                        job.append(t, 0.0, tf);
+                                        // 只读英文时正在读译文里的这句：和原文一样标出来
+                                        let reading = aloud_span.as_ref().filter(|(p, _, tr)| *p == i && *tr).map(|(_, r, _)| {
+                                            let b = |c: usize| t.char_indices().nth(c).map_or(t.len(), |(b, _)| b);
+                                            b(r.start)..b(r.end)
+                                        });
+                                        match &reading {
+                                            Some(rg) => {
+                                                let mut hl = tf.clone();
+                                                hl.color = theme.text();
+                                                hl.underline = Stroke::new(2.0, Color32::from_rgb(0xE0, 0x7A, 0x2E));
+                                                hl.background = Color32::from_rgba_unmultiplied(0xE0, 0x7A, 0x2E, if dark { 0x38 } else { 0x26 });
+                                                job.append(&t[..rg.start], 0.0, tf.clone());
+                                                job.append(&t[rg.clone()], 0.0, hl);
+                                                job.append(&t[rg.end..], 0.0, tf);
+                                            }
+                                            None => job.append(t, 0.0, tf),
+                                        }
                                         let g = ui.painter().layout_job(job);
                                         let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
                                         ui.painter().galley(r.min, g.clone(), theme.text());
+                                        if follow && let Some((_, cr, _)) = aloud_span.as_ref().filter(|(p, _, tr)| *p == i && *tr) {
+                                            let caret = |c: usize| g.pos_from_cursor(egui::text::CCursor::new(c + indent)).translate(r.min.to_vec2());
+                                            let (top, bottom) = (caret(cr.start).top(), caret(cr.end).bottom());
+                                            let clip = ui.clip_rect();
+                                            if top < clip.top() + 4.0 || bottom > clip.bottom() - size * 1.6 {
+                                                follow_y = Some(top - content_top);
+                                            }
+                                        }
                                         if alpha > 0.5 {
                                             trans_laid.push((r, g));
                                         }
@@ -2589,8 +2712,9 @@ impl ReaderApp {
 
     fn tts_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut fetch = false;
-        let mut trial = false;
+        let mut trial: Option<&str> = None;
         let src_before = self.tts_cfg.source;
+        let english = &mut self.saved.settings.aloud_english;
         let cfg = &mut self.tts_cfg;
         egui::Grid::new("tts-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
             ui.label("声音来源");
@@ -2646,7 +2770,7 @@ impl ReaderApp {
             ui.label("音色");
             ui.vertical(|ui| {
                 let list = match &self.voice_list {
-                    Some((s, l)) if *s == src => l.clone(),
+                    Some((s, l)) if *s == src => l.iter().filter(|v| !v.en).cloned().collect(),
                     _ => tts::providers::builtin_voices(src, c),
                 };
                 let current = c.filled(src).voice;
@@ -2680,6 +2804,43 @@ impl ReaderApp {
             });
             ui.end_row();
 
+            // 英文句子用的音色：有英文音色列表的列英文的，没有的（AI 音色大多中英都能读）列同一批
+            ui.label("英文音色");
+            ui.vertical(|ui| {
+                let fetched: Vec<tts::providers::Voice> = match &self.voice_list {
+                    Some((s, l)) if *s == src => l.iter().filter(|v| v.en).cloned().collect(),
+                    _ => Vec::new(),
+                };
+                let mut list = tts::providers::builtin_voices_en(src);
+                for v in fetched {
+                    if !list.iter().any(|x| x.id == v.id) {
+                        list.push(v);
+                    }
+                }
+                let same_list = list.is_empty() && src != Source::System;
+                if same_list {
+                    list = tts::providers::builtin_voices(src, c);
+                }
+                let current = c.filled(src).voice_en;
+                let shown = list.iter().find(|v| v.id == current).map_or_else(
+                    || if current.is_empty() { "系统默认".to_string() } else { current.clone() },
+                    |v| v.name.clone(),
+                );
+                egui::ComboBox::from_id_salt("tts-voice-en").selected_text(shown).width(240.0).height(360.0).show_ui(ui, |ui| {
+                    if same_list && ui.selectable_label(c.voice_en.is_empty(), "和上面的音色一样").clicked() {
+                        c.voice_en.clear();
+                    }
+                    for v in &list {
+                        if ui.selectable_label(current == v.id, &v.name).on_hover_text(&v.id).clicked() {
+                            c.voice_en = v.id.clone();
+                        }
+                    }
+                });
+                ui.add(egui::TextEdit::singleline(&mut c.voice_en).hint_text("或者直接填音色 ID").desired_width(170.0));
+                ui.label(RichText::new("读英文句子时用（英文书、“只读英文”）").weak());
+            });
+            ui.end_row();
+
             ui.label("语速");
             let mut sp = cfg.speed();
             if ui.add(egui::Slider::new(&mut sp, 0.5..=2.0).step_by(0.05).suffix("×")).changed() {
@@ -2693,10 +2854,20 @@ impl ReaderApp {
                 ui.end_row();
             }
 
+            ui.label("朗读内容");
+            ui.vertical(|ui| {
+                ui.checkbox(english, "只读英文（练听力）");
+                ui.label(RichText::new("英文段落读原文，中文段落读它的英文译文（用双语对照的翻译）").weak());
+            });
+            ui.end_row();
+
             ui.label("");
             ui.horizontal(|ui| {
                 if ui.button("▶ 试听").clicked() {
-                    trial = true;
+                    trial = Some(TRIAL_TEXT);
+                }
+                if ui.button("▶ 试听英文").clicked() {
+                    trial = Some(TRIAL_TEXT_EN);
                 }
                 if let Some(m) = &self.trial_msg {
                     ui.label(RichText::new(m).weak());
@@ -2722,9 +2893,9 @@ impl ReaderApp {
         if (fetch || (src == Source::System && !have && self.voices_msg.is_none())) && self.voices_rx.is_none() {
             self.fetch_voices(ctx, src);
         }
-        if trial {
+        if let Some(text) = trial {
             self.flush_tts_cfg();
-            self.trial(ctx);
+            self.trial(ctx, text);
         }
     }
 

@@ -86,6 +86,8 @@ pub struct Settings {
     pub pdf_invert: bool,
     /// 双语对照（每段下面显示译文）
     pub bilingual: bool,
+    /// 朗读只读英文（英文原文 + 中文段落的英文译文），练听力用
+    pub aloud_english: bool,
 }
 
 impl Default for Settings {
@@ -105,6 +107,7 @@ impl Default for Settings {
             pdf_zoom: 1.0,
             pdf_invert: true,
             bilingual: false,
+            aloud_english: false,
         }
     }
 }

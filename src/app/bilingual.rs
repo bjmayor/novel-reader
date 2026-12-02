@@ -2,12 +2,14 @@
 //! 段落下面画译文的代码在 `reading()` 里（见 `ReaderApp::translation_for`）。
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Button, Color32, RichText};
 
-use super::ReaderApp;
+use super::{AloudStatus, ReaderApp};
 use crate::translate::{self, Cache, Engine, Job, TrError, TranslateConfig, Translator};
+use crate::tts;
 
 /// 一次最多翻几段 / 多少字节。
 const BATCH_PARAS: usize = 16;
@@ -64,7 +66,7 @@ impl Bilingual {
     }
 
     /// 设置改了：之前的错误和失败记录都作废。
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.error = None;
         self.failed.clear();
     }
@@ -90,6 +92,34 @@ pub(super) enum Shown<'a> {
 impl ReaderApp {
     pub(super) fn bilingual_on(&self) -> bool {
         self.saved.settings.bilingual && self.book.as_ref().is_some_and(|b| !b.pdf)
+    }
+
+    /// 只读英文：要翻成英文的段落在哪一章、从第几段起（正在读的或等着读的）。
+    fn english_aloud_need(&self) -> Option<(usize, usize, bool)> {
+        let a = self.aloud.as_ref().filter(|a| a.english)?;
+        let waiting = matches!(a.status, AloudStatus::Translating(..));
+        let para = match a.sentences.get(a.cur) {
+            Some(s) if s.para != tts::TITLE => s.para,
+            Some(_) => 0,
+            None => a.from.map_or(0, |p| p.para),
+        };
+        Some((a.chapter, para, waiting))
+    }
+
+    /// 只读英文：某章要读的句子。还有没翻好的段落时返回 Err((已翻好, 一共要翻))，见 [`english_plan`]。
+    pub(super) fn english_sentences(&self, chapter: usize, from_para: usize) -> Result<Vec<tts::Sentence>, (usize, usize)> {
+        let Some(book) = &self.book else { return Ok(Vec::new()) };
+        let Some(ch) = book.chapters.get(chapter) else { return Ok(Vec::new()) };
+        let tag = self.bi.cfg.tag();
+        let paras: Vec<&str> = book.paragraphs(chapter).into_iter().map(|r| &book.text[r]).collect();
+        english_plan(&ch.title, &paras, from_para, |text| {
+            let k = translate::key(&tag, "en", text);
+            match self.bi.cache.get(&k) {
+                Some(t) => Tr::Done(t),
+                None if self.bi.failed.contains(&k) => Tr::Failed,
+                None => Tr::Missing,
+            }
+        })
     }
 
     /// `tag` 是 `cfg.tag()`（循环外先算好）。
@@ -138,7 +168,8 @@ impl ReaderApp {
             }
         }
 
-        let Some(book) = self.book.as_ref().filter(|_| self.bilingual_on()) else {
+        let english = self.english_aloud_need();
+        let Some(book) = self.book.as_ref().filter(|_| self.bilingual_on() || english.is_some()) else {
             self.bi.flush();
             return;
         };
@@ -153,17 +184,39 @@ impl ReaderApp {
             return;
         }
 
-        // 从屏幕顶上那段往下找没翻过的，凑一批（同一目标语言）
+        // 从屏幕顶上那段往下找没翻过的，凑一批（同一目标语言）。
+        // 只读英文时先翻朗读要用的：等着开读的那章优先，边读边翻本章剩下的和下一章
         let tag = self.bi.cfg.tag();
-        let start = self.first_visible.min(self.paras.len());
-        let end = (start + LOOKAHEAD).min(self.paras.len());
+        let mut cands: Vec<Range<usize>> = Vec::new();
+        let visible = |cands: &mut Vec<Range<usize>>| {
+            let start = self.first_visible.min(self.paras.len());
+            let end = (start + LOOKAHEAD).min(self.paras.len());
+            cands.extend(self.paras[start..end].iter().cloned());
+        };
+        match english {
+            Some((chapter, para, waiting)) => {
+                let paras = book.paragraphs(chapter);
+                cands.extend(paras[para.min(paras.len())..].iter().cloned());
+                if !waiting {
+                    if self.bilingual_on() {
+                        visible(&mut cands);
+                    }
+                    cands.extend(book.paragraphs(chapter + 1));
+                }
+            }
+            None => visible(&mut cands),
+        }
+        let only_en = english.is_some_and(|(_, _, waiting)| waiting);
         let mut target: Option<&'static str> = None;
         let (mut texts, mut keys, mut bytes) = (Vec::new(), Vec::new(), 0);
-        for r in &self.paras[start..end] {
+        for r in &cands {
             let text = &book.text[r.clone()];
             let Some(t) = translate::target_for(text) else { continue };
+            if (only_en || !self.bilingual_on()) && t != "en" {
+                continue;
+            }
             let k = translate::key(&tag, t, text);
-            if self.bi.cache.get(&k).is_some() || self.bi.failed.contains(&k) {
+            if self.bi.cache.get(&k).is_some() || self.bi.failed.contains(&k) || keys.contains(&k) {
                 continue;
             }
             if target.is_some_and(|x| x != t) {
@@ -298,8 +351,84 @@ impl ReaderApp {
     }
 }
 
+/// 某段中文的英文译文。
+pub(super) enum Tr<'a> {
+    Done(&'a str),
+    Failed,
+    Missing,
+}
+
+/// 只读英文：英文段落读原文，中文段落读英文译文（翻译失败的跳过），标题是英文才读。
+/// 从 `from_para` 往后还有没翻好的段落时返回 Err((已翻好, 一共要翻))。
+pub(super) fn english_plan<'a>(
+    title: &str,
+    paras: &[&'a str],
+    from_para: usize,
+    tr: impl Fn(&str) -> Tr<'a>,
+) -> Result<Vec<tts::Sentence>, (usize, usize)> {
+    let mut out = Vec::new();
+    if tts::is_english(title) {
+        out.extend(tts::split(title, &[]));
+    }
+    let (mut done, mut total) = (0, 0);
+    for (p, &text) in paras.iter().enumerate() {
+        let (read, trans) = match translate::target_for(text) {
+            Some("en") => {
+                let t = match tr(text) {
+                    Tr::Done(t) if t.trim() != text.trim() => Some(t),
+                    Tr::Failed | Tr::Done(_) => None,
+                    Tr::Missing => {
+                        if p >= from_para {
+                            total += 1;
+                        }
+                        continue;
+                    }
+                };
+                if p >= from_para {
+                    total += 1;
+                    done += 1;
+                }
+                let Some(t) = t else { continue };
+                (t, true)
+            }
+            Some(_) => (text, false),
+            None => continue,
+        };
+        out.extend(tts::split("", &[read]).into_iter().map(|s| tts::Sentence { para: p, trans, ..s }));
+    }
+    if done < total { Err((done, total)) } else { Ok(out) }
+}
+
 fn open_language_settings() {
     let _ = std::process::Command::new("open")
         .arg("x-apple.systempreferences:com.apple.Localization-Settings.extension")
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn english_plan_reads_originals_and_translations() {
+        let paras = ["Hello there. How are you?", "他笑了。", "天下雨了。", "……"];
+        let tr = |t: &str| match t {
+            "他笑了。" => Tr::Done("He smiled."),
+            "天下雨了。" => Tr::Missing,
+            _ => Tr::Failed,
+        };
+        // 第 2 段还没翻：从第 0 段开始读要等，2 段里翻好 1 段
+        assert_eq!(english_plan("第一章", &paras, 0, tr).err(), Some((1, 2)));
+        // 从第 3 段往后读：不用等，前面已有的照样排上（上一句能退回去）
+        let s = english_plan("Chapter 1", &paras, 3, tr).unwrap();
+        let got: Vec<(usize, &str, bool)> = s.iter().map(|x| (x.para, x.text.as_str(), x.trans)).collect();
+        assert_eq!(
+            got,
+            [(tts::TITLE, "Chapter 1", false), (0, "Hello there.", false), (0, "How are you?", false), (1, "He smiled.", true)]
+        );
+        assert_eq!((s[3].start, s[3].end), (0, 10));
+        // 翻译失败的段落跳过，不用等
+        let all_failed = |t: &str| if t == "他笑了。" { Tr::Done("He smiled.") } else { Tr::Failed };
+        assert_eq!(english_plan("", &paras, 0, all_failed).unwrap().len(), 3);
+    }
 }

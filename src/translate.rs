@@ -173,8 +173,8 @@ impl Cache {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrError {
-    /// 系统翻译的语言包还没下载
-    NotInstalled,
+    /// 系统翻译的语言包还没下载（缺的语言对，如 "zh-Hant:en"）
+    NotInstalled(Option<String>),
     /// 系统不支持（太旧、不是 macOS、缺少小助手）
     Unsupported(String),
     /// AI 没填 Key / 地址 / 模型
@@ -187,7 +187,7 @@ pub enum TrError {
 impl TrError {
     pub fn message(&self) -> String {
         match self {
-            TrError::NotInstalled => "系统翻译还没有下载语言包。打开“系统设置 → 通用 → 语言与地区 → 翻译语言”，下载“英语”和“中文（简体）”（看繁体书再加“中文（繁体）”），然后点“重试”。".into(),
+            TrError::NotInstalled(_) => "系统翻译第一次用要下载语言包（只要下载一次，之后不联网也能翻）。点“下载语言包”，在弹出的窗口里点“下载”。".into(),
             TrError::Unsupported(m) => format!("用不了系统翻译：{m}。可以在“翻译设置”里改用 AI 翻译。"),
             TrError::Missing(what) => format!("AI 翻译还没填{what}，请到“翻译设置”里填好。"),
             TrError::Auth => "AI 翻译的 Key 不对或已失效，请到“翻译设置”里检查。".into(),
@@ -274,6 +274,15 @@ fn helper_path() -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join("nr-translate")).find(|p| p.is_file())
 }
 
+/// 打开下载语言包的小窗口（系统自己的下载对话框），等它关掉。默认英语↔简体中文，`extra` 是另外缺的语言对。
+/// 返回 true 表示都装好了。
+pub fn download_packs(extra: Option<&str>) -> bool {
+    let Some(path) = helper_path() else { return false };
+    let mut cmd = Command::new(path);
+    cmd.arg("--download").args(extra).stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.output().is_ok_and(|o| o.status.success())
+}
+
 fn system(helper: &mut Option<Helper>, target: &str, texts: &[String]) -> Result<Vec<Option<String>>, TrError> {
     if !cfg!(target_os = "macos") {
         return Err(TrError::Unsupported("系统翻译只在 macOS 上有".into()));
@@ -314,7 +323,7 @@ fn parse_helper_reply(line: &str, n: usize) -> Result<Vec<Option<String>>, TrErr
     if let Some(err) = v["error"].as_str() {
         let detail = v["detail"].as_str().unwrap_or(err).to_string();
         return Err(match err {
-            "notInstalled" => TrError::NotInstalled,
+            "notInstalled" => TrError::NotInstalled(v["pair"].as_str().map(str::to_string)),
             "unsupported" => TrError::Unsupported(detail),
             "unknownLanguage" => return Ok(vec![None; n]),
             _ => TrError::Other(detail),
@@ -460,7 +469,11 @@ mod tests {
     #[test]
     fn helper_replies() {
         assert_eq!(parse_helper_reply(r#"{"id":1,"texts":["甲","乙"]}"#, 2).unwrap(), vec![Some("甲".into()), Some("乙".into())]);
-        assert_eq!(parse_helper_reply(r#"{"id":1,"error":"notInstalled"}"#, 1).unwrap_err(), TrError::NotInstalled);
+        assert_eq!(parse_helper_reply(r#"{"id":1,"error":"notInstalled"}"#, 1).unwrap_err(), TrError::NotInstalled(None));
+        assert_eq!(
+            parse_helper_reply(r#"{"id":1,"error":"notInstalled","pair":"zh-Hant:en"}"#, 1).unwrap_err(),
+            TrError::NotInstalled(Some("zh-Hant:en".into()))
+        );
         assert_eq!(parse_helper_reply(r#"{"id":1,"error":"unknownLanguage"}"#, 2).unwrap(), vec![None, None]);
         assert!(matches!(parse_helper_reply(r#"{"id":1,"error":"unsupported","detail":"旧"}"#, 1), Err(TrError::Unsupported(d)) if d == "旧"));
     }

@@ -714,7 +714,10 @@ impl ReaderApp {
             match self.english_sentences(chapter, from.map_or(0, |p| p.para)) {
                 Ok(_) => self.start_aloud(ctx, chapter, from),
                 Err(progress) => {
-                    let err = self.bi.error.as_ref().map(|e| format!("翻译出错：{}", e.message()));
+                    let err = self.bi.error.as_ref().map(|e| match e {
+                        crate::translate::TrError::NotInstalled(_) => "要先下载翻译语言包（点上面的“下载语言包”）".to_string(),
+                        e => format!("翻译出错：{}", e.message()),
+                    });
                     if let Some(a) = &mut self.aloud {
                         a.status = match err {
                             Some(m) => AloudStatus::Failed(m),

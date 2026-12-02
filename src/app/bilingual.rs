@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Button, Color32, RichText};
@@ -34,6 +35,8 @@ pub(super) struct Bilingual {
     saved_at: Instant,
     /// “试一下”：(任务编号, 结果)
     trial: Option<(u64, Option<String>)>,
+    /// 正在下载语言包（窗口关掉时收到结果）
+    downloading: Option<mpsc::Receiver<bool>>,
 }
 
 impl Bilingual {
@@ -51,6 +54,7 @@ impl Bilingual {
             show_window: false,
             saved_at: Instant::now(),
             trial: None,
+            downloading: None,
         }
     }
 
@@ -63,6 +67,24 @@ impl Bilingual {
 
     fn pending(&self, key: &str) -> bool {
         self.in_flight.as_ref().is_some_and(|(_, keys)| keys.iter().any(|k| k == key))
+    }
+
+    /// 后台打开下载语言包的窗口。
+    fn start_download(&mut self, ctx: &egui::Context) {
+        if self.downloading.is_some() {
+            return;
+        }
+        let extra = match &self.error {
+            Some(TrError::NotInstalled(p)) => p.clone(),
+            _ => None,
+        };
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(translate::download_packs(extra.as_deref()));
+            ctx.request_repaint();
+        });
+        self.downloading = Some(rx);
     }
 
     /// 设置改了：之前的错误和失败记录都作废。
@@ -168,6 +190,18 @@ impl ReaderApp {
             }
         }
 
+        // 下载语言包的窗口关了：不管装没装好都重试一次，还缺的话会再提示
+        if let Some(rx) = &self.bi.downloading
+            && let Ok(ok) = rx.try_recv()
+        {
+            self.bi.downloading = None;
+            self.bi.trial = None;
+            self.retry_translation(ctx);
+            if !ok {
+                eprintln!("语言包没有全部装好");
+            }
+        }
+
         let english = self.english_aloud_need();
         let Some(book) = self.book.as_ref().filter(|_| self.bilingual_on() || english.is_some()) else {
             self.bi.flush();
@@ -238,11 +272,27 @@ impl ReaderApp {
         self.bi.translator(ctx).send(Job { id, target, texts, cfg });
     }
 
+    /// 清掉出错记录重新翻；只读英文正卡在等翻译的话也接着开始。
+    pub(super) fn retry_translation(&mut self, ctx: &egui::Context) {
+        self.bi.reset();
+        if let Some(a) = &self.aloud
+            && a.sentences.is_empty()
+            && matches!(a.status, AloudStatus::Failed(_))
+        {
+            let (chapter, from) = (a.chapter, a.from);
+            self.start_aloud(ctx, chapter, from);
+        }
+    }
+
     /// 阅读区上方的出错提示。
     pub(super) fn bilingual_banner(&mut self, ui: &mut egui::Ui) {
         let Some(err) = self.bi.error.clone().filter(|_| self.bilingual_on()) else { return };
+        let ctx = ui.ctx().clone();
+        let not_installed = matches!(err, TrError::NotInstalled(_)) && cfg!(target_os = "macos");
+        let downloading = self.bi.downloading.is_some();
         let mut retry = false;
         let mut settings = false;
+        let mut download = false;
         egui::Panel::top("bilingual-error").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -250,24 +300,34 @@ impl ReaderApp {
                 ui.label(err.message());
             });
             ui.horizontal(|ui| {
-                if err == TrError::NotInstalled && cfg!(target_os = "macos") && ui.button("打开系统设置").clicked() {
-                    open_language_settings();
+                if not_installed {
+                    if downloading {
+                        ui.spinner();
+                        ui.label("在弹出的窗口里点“下载”，下载完会自动接着翻译…");
+                    } else if ui.button(RichText::new("⬇ 下载语言包").strong()).clicked() {
+                        download = true;
+                    }
                 }
-                if ui.button("重试").clicked() {
-                    retry = true;
-                }
-                if ui.button("翻译设置…").clicked() {
-                    settings = true;
-                }
-                if ui.button("关闭双语").clicked() {
-                    self.saved.settings.bilingual = false;
-                    retry = true;
+                if !downloading {
+                    if ui.button("重试").clicked() {
+                        retry = true;
+                    }
+                    if ui.button("翻译设置…").clicked() {
+                        settings = true;
+                    }
+                    if ui.button("关闭双语").clicked() {
+                        self.saved.settings.bilingual = false;
+                        retry = true;
+                    }
                 }
             });
             ui.add_space(4.0);
         });
+        if download {
+            self.bi.start_download(&ctx);
+        }
         if retry {
-            self.bi.reset();
+            self.retry_translation(&ctx);
         }
         if settings {
             self.bi.show_window = true;
@@ -278,6 +338,7 @@ impl ReaderApp {
         let mut open = self.bi.show_window;
         let before = self.bi.cfg.clone();
         let mut trial = false;
+        let mut download = false;
         egui::Window::new("翻译设置")
             .open(&mut open)
             .collapsible(false)
@@ -292,9 +353,19 @@ impl ReaderApp {
                 ui.add_space(6.0);
                 match cfg.engine {
                     Engine::System => {
-                        ui.label(RichText::new("第一次用要下载语言包：系统设置 → 通用 → 语言与地区 → 翻译语言，下载“英语”和“中文（简体）”（看繁体书再加“中文（繁体）”）。").weak());
-                        if cfg!(target_os = "macos") && ui.button("打开系统设置").clicked() {
-                            open_language_settings();
+                        ui.label(RichText::new("第一次用要下载语言包（英语和中文，只要下载一次）。点下面的按钮，在弹出的窗口里点“下载”；已经下好的会直接显示“已装好”。").weak());
+                        if cfg!(target_os = "macos") {
+                            ui.horizontal(|ui| {
+                                if self.bi.downloading.is_some() {
+                                    ui.spinner();
+                                    ui.label("等你在弹出的窗口里点“下载”…");
+                                } else if ui.button("⬇ 下载语言包").clicked() {
+                                    download = true;
+                                }
+                                if ui.link("或者到系统设置里管理").clicked() {
+                                    open_language_settings();
+                                }
+                            });
                         }
                     }
                     Engine::Ai => {
@@ -334,6 +405,9 @@ impl ReaderApp {
                 }
             });
         self.bi.show_window = open;
+        if download {
+            self.bi.start_download(ctx);
+        }
         if self.bi.cfg != before {
             self.bi.reset();
             self.bi.trial = None;

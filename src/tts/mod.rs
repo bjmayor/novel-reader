@@ -257,26 +257,8 @@ pub fn load() -> TtsConfig {
 /// 保存朗读设置。里面有 Key，Unix 上只允许自己读写。
 pub fn store(cfg: &TtsConfig) -> std::io::Result<()> {
     let Some(path) = config_path() else { return Ok(()) };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(cfg).map_err(std::io::Error::other)?;
-    {
-        use std::io::Write;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let mut f = o.open(&tmp)?;
-        f.write_all(&bytes)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, &path)
+    crate::state::write_private(&path, &bytes)
 }
 
 // ---------------------------------------------------------------------------

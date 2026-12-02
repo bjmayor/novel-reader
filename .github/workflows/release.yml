@@ -52,6 +52,12 @@ jobs:
               echo "NOTARY_ISSUER=$NOTARY_ISSUER"
             } >> "$GITHUB_ENV"
           fi
+      # 系统翻译小助手要 Xcode 26（Swift 6.2）
+      - name: 选 Xcode 26
+        run: |
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          swift --version
       - run: ./scripts/package-macos.sh
       - uses: actions/upload-artifact@v7
         with:

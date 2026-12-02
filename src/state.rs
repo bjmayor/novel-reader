@@ -84,6 +84,8 @@ pub struct Settings {
     pub pdf_zoom: f32,
     /// 夜间主题下 PDF 反色显示
     pub pdf_invert: bool,
+    /// 双语对照（每段下面显示译文）
+    pub bilingual: bool,
 }
 
 impl Default for Settings {
@@ -102,6 +104,7 @@ impl Default for Settings {
             convert: ZhConvert::None,
             pdf_zoom: 1.0,
             pdf_invert: true,
+            bilingual: false,
         }
     }
 }
@@ -193,6 +196,29 @@ pub fn store_path() -> Option<PathBuf> {
 
 pub fn data_dir() -> Option<PathBuf> {
     eframe::storage_dir("novel-reader")
+}
+
+/// 写只有自己能读写的文件（里面有 Key）：先写临时文件再改名。
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
+        f.write_all(bytes)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 /// 新书编号：路径 + 当前纳秒的哈希，16 位十六进制。

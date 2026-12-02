@@ -63,6 +63,9 @@ cp "$PDFIUM/libpdfium.dylib" "$APP/Contents/Frameworks/"
 cp -R "$PDFIUM/PDFium-licenses" "$APP/Contents/Resources/"
 rm -rf "$PDFIUM"
 
+# 系统翻译小助手（双语对照用）
+./scripts/build-translate-helper.sh "$APP/Contents/MacOS/nr-translate" universal
+
 # 运行一个命令，超过 $1 秒还没结束就结束它（macOS 没有自带 timeout 命令）
 with_timeout() {
   local secs=$1; shift
@@ -81,8 +84,9 @@ IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n '
 
 if [ -n "$IDENTITY" ]; then
   echo "签名：$IDENTITY"
-  # 先签里面的库，再签整个 app；开启强化运行时（公证要求），PDFium 和 app 同一个团队签名，所以能加载
+  # 先签里面的库和小助手，再签整个 app；开启强化运行时（公证要求），PDFium 和 app 同一个团队签名，所以能加载
   codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Frameworks/libpdfium.dylib"
+  codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/MacOS/nr-translate"
   codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP"
   codesign --verify --strict --deep "$APP"
 else

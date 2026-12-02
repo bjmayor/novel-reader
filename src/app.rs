@@ -23,7 +23,9 @@ use crate::tts::engine::{Cmd, Event, Narrator};
 use crate::tts::providers::Voice;
 use crate::tts::{self, Source, TtsConfig, TtsError};
 
+mod bilingual;
 mod pdf_view;
+use bilingual::{Bilingual, Shown};
 use pdf_view::{Jump, PdfView};
 
 const APP_TITLE: &str = "小说阅读器";
@@ -125,6 +127,8 @@ struct Import {
     entries: Vec<apple_books::Entry>,
     chosen: Vec<bool>,
     filter: String,
+    /// 上次点的那本（按住 Shift 再点另一本，就选中中间一段）
+    anchor: Option<usize>,
 }
 
 enum ShelfAction {
@@ -201,6 +205,8 @@ pub struct ReaderApp {
     /// 从“图书”App 导入的对话框
     import: Option<Import>,
     shelf_filter: String,
+    /// 双语对照
+    bi: Bilingual,
 
     // 朗读
     tts_cfg: TtsConfig,
@@ -296,6 +302,7 @@ impl ReaderApp {
             confirm_remove: None,
             import: None,
             shelf_filter: String::new(),
+            bi: Bilingual::new(),
             tts_cfg: tts_cfg.clone(),
             tts_written: tts_cfg.clone(),
             tts_sent: tts_cfg.clone(),
@@ -1165,6 +1172,17 @@ impl ReaderApp {
                             self.toggle_aloud(&ctx);
                         }
                     }
+                    let bi = self.saved.settings.bilingual;
+                    let pdf = self.is_pdf();
+                    let resp = ui
+                        .add_enabled_ui(!pdf, |ui| ui.selectable_label(bi && !pdf, "🌐 双语"))
+                        .inner
+                        .on_hover_text("每段下面显示译文：外文配中文，中文配英文")
+                        .on_disabled_hover_text("PDF 暂不支持双语对照");
+                    if resp.clicked() {
+                        self.saved.settings.bilingual = !bi;
+                        self.bi.error = None;
+                    }
                 }
                 ui.toggle_value(&mut self.show_settings, "Aa 设置")
                     .on_hover_text("字号、背景、字体等");
@@ -1684,6 +1702,7 @@ impl ReaderApp {
             .filter(|s| s.para != tts::TITLE)
             .map(|s| (s.para, s.start..s.end));
         let follow = self.aloud_follow && aloud_span.is_some() && !self.selecting && self.menu.is_none();
+        let bi_tag = self.bilingual_on().then(|| self.bi.cfg.tag());
         let mut follow_y: Option<f32> = None;
         let mut first_visible: Option<usize> = None;
 
@@ -1776,6 +1795,35 @@ impl ReaderApp {
                                 }
                                 laid.push((rect, galley));
                                 lens.push(len);
+
+                                // 双语对照：译文排在原文下面，小一号、淡一些
+                                if let Some(tag) = &bi_tag {
+                                    let shown = match self.translation_for(tag, text) {
+                                        Shown::Text(t) => Some((t, 0.6)),
+                                        Shown::Pending => Some(("翻译中…", 0.35)),
+                                        Shown::Nothing => None,
+                                    };
+                                    if let Some((t, alpha)) = shown {
+                                        ui.add_space(-ui.spacing().item_spacing.y * 0.6);
+                                        let size = fs * 0.82;
+                                        let tf = TextFormat {
+                                            font_id: FontId::new(size, family.clone()),
+                                            color: theme.text().gamma_multiply(alpha),
+                                            line_height: Some(size * 1.6),
+                                            valign: Align::Center,
+                                            ..Default::default()
+                                        };
+                                        let mut job = LayoutJob::default();
+                                        job.wrap.max_width = col;
+                                        if settings.indent {
+                                            job.append("\u{3000}\u{3000}", 0.0, tf.clone());
+                                        }
+                                        job.append(t, 0.0, tf);
+                                        let g = ui.painter().layout_job(job);
+                                        let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+                                        ui.painter().galley(r.min, g, theme.text());
+                                    }
+                                }
                             }
 
                             // 有笔记的划线：末尾画个小圆点
@@ -2076,7 +2124,7 @@ impl ReaderApp {
             let _ = tx.send(apple_books::scan());
             ctx.request_repaint();
         });
-        self.import = Some(Import { rx: Some(rx), entries: Vec::new(), chosen: Vec::new(), filter: String::new() });
+        self.import = Some(Import { rx: Some(rx), entries: Vec::new(), chosen: Vec::new(), filter: String::new(), anchor: None });
     }
 
     fn import_dialog(&mut self, ctx: &egui::Context) {
@@ -2117,29 +2165,39 @@ impl ReaderApp {
             } else {
                 ui.label(RichText::new("书不会复制，书架直接打开“图书”App 里的文件。商店买的书有版权保护，只能在“图书”App 里读。").weak());
                 ui.add_space(6.0);
+                let f = imp.filter.trim().to_lowercase();
+                let matches = |e: &apple_books::Entry| {
+                    f.is_empty() || e.title.to_lowercase().contains(&f) || e.author.to_lowercase().contains(&f)
+                };
+                let selectable = |i: usize, e: &apple_books::Entry| {
+                    let _ = i;
+                    e.status == apple_books::Status::Ok && saved.record(&e.path).is_none()
+                };
+                // 当前列表里能选的（有查找词时只算找到的）
+                let visible: Vec<usize> =
+                    (0..imp.entries.len()).filter(|&i| selectable(i, &imp.entries[i]) && matches(&imp.entries[i])).collect();
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut imp.filter).hint_text("🔍 按书名或作者查找").desired_width(220.0));
-                    let f = imp.filter.trim().to_lowercase();
-                    let selectable: Vec<usize> = (0..imp.entries.len())
-                        .filter(|&i| {
-                            let e = &imp.entries[i];
-                            e.status == apple_books::Status::Ok
-                                && saved.record(&e.path).is_none()
-                                && (f.is_empty() || e.title.to_lowercase().contains(&f) || e.author.to_lowercase().contains(&f))
-                        })
-                        .collect();
-                    let all = !selectable.is_empty() && selectable.iter().all(|&i| imp.chosen[i]);
-                    if ui.button(if all { "全不选" } else { "全选" }).clicked() {
-                        for i in selectable {
+                    let all = !visible.is_empty() && visible.iter().all(|&i| imp.chosen[i]);
+                    let label = if all {
+                        "☐ 全不选".to_string()
+                    } else if f.is_empty() {
+                        format!("☑ 全选（{} 本）", visible.len())
+                    } else {
+                        format!("☑ 全选找到的 {} 本", visible.len())
+                    };
+                    if ui.add_enabled(!visible.is_empty(), Button::new(RichText::new(label).strong())).clicked() {
+                        for &i in &visible {
                             imp.chosen[i] = !all;
                         }
                     }
                 });
+                ui.label(RichText::new("提示：按住 Shift 再点一本，会选中两本之间的所有书。").weak().small());
                 ui.add_space(4.0);
-                let f = imp.filter.trim().to_lowercase();
+                let shift = ui.input(|i| i.modifiers.shift);
                 egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.6).auto_shrink([false, true]).show(ui, |ui| {
                     for (i, e) in imp.entries.iter().enumerate() {
-                        if !f.is_empty() && !e.title.to_lowercase().contains(&f) && !e.author.to_lowercase().contains(&f) {
+                        if !matches(e) {
                             continue;
                         }
                         let on_shelf = saved.record(&e.path).is_some();
@@ -2154,7 +2212,19 @@ impl ReaderApp {
                                 format!("{}　— {author}{more}", e.title)
                             };
                             if ui.add_enabled(ok, egui::Checkbox::new(&mut c, label)).changed() {
-                                imp.chosen[i] = c;
+                                match imp.anchor.filter(|_| shift) {
+                                    // Shift：把上次点的那本到这本之间（列表里看得到、能选的）都设成同样的状态
+                                    Some(a) => {
+                                        for j in a.min(i)..=a.max(i) {
+                                            let ej = &imp.entries[j];
+                                            if ej.status == apple_books::Status::Ok && saved.record(&ej.path).is_none() && matches(ej) {
+                                                imp.chosen[j] = c;
+                                            }
+                                        }
+                                    }
+                                    None => imp.chosen[i] = c,
+                                }
+                                imp.anchor = Some(i);
                             }
                             let note = match e.status {
                                 _ if on_shelf => "已在书架".to_string(),
@@ -2212,6 +2282,7 @@ impl ReaderApp {
         let mut reopen: Option<Encoding> = None;
         let mut pick_font = false;
         let mut open_tts = false;
+        let mut open_translate = false;
         egui::Window::new("阅读设置")
             .open(&mut open)
             .collapsible(false)
@@ -2393,9 +2464,14 @@ impl ReaderApp {
                 });
 
                 ui.add_space(8.0);
-                if ui.button("🔊 朗读声音…").on_hover_text("选择朗读用的声音、语速").clicked() {
-                    open_tts = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("🔊 朗读声音…").on_hover_text("选择朗读用的声音、语速").clicked() {
+                        open_tts = true;
+                    }
+                    if ui.button("🌐 翻译设置…").on_hover_text("双语对照用系统翻译还是 AI").clicked() {
+                        open_translate = true;
+                    }
+                });
                 ui.collapsing("键盘快捷键", |ui| {
                     for (k, v) in [
                         ("空格 / PageDown", "向下翻一屏（到章末自动进入下一章）"),
@@ -2426,6 +2502,9 @@ impl ReaderApp {
         self.show_settings = open;
         if open_tts {
             self.show_tts_settings = true;
+        }
+        if open_translate {
+            self.bi.show_window = true;
         }
 
         if pick_font
@@ -2891,6 +2970,7 @@ impl eframe::App for ReaderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        self.bilingual_poll(&ctx);
         self.handle_keys(&ctx);
 
         self.toolbar(ui);
@@ -2911,6 +2991,7 @@ impl eframe::App for ReaderApp {
             } else if self.show_notes {
                 self.notes_panel(ui);
             }
+            self.bilingual_banner(ui);
             self.reading(ui);
             self.popups(&ctx);
         } else {
@@ -2918,6 +2999,7 @@ impl eframe::App for ReaderApp {
         }
         self.settings_window(&ctx);
         self.tts_window(&ctx);
+        self.translate_window(&ctx);
         self.note_editor(&ctx);
         self.overlays(&ctx);
         self.sync_progress();
@@ -2929,6 +3011,7 @@ impl eframe::App for ReaderApp {
     }
 
     fn on_exit(&mut self) {
+        self.bi.flush();
         self.sync_progress();
         self.persist(true);
         self.flush_tts_cfg();

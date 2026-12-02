@@ -375,7 +375,7 @@ fn is_block(name: &str) -> bool {
         "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "ul" | "ol" | "dl" | "dt" | "dd"
             | "blockquote" | "pre" | "section" | "article" | "header" | "footer" | "aside" | "nav" | "figure"
             | "figcaption" | "table" | "tr" | "caption" | "hr" | "br" | "body" | "main" | "address" | "center"
-            | "tbody" | "thead" | "tfoot"
+            | "tbody" | "thead" | "tfoot" | "hgroup"
     )
 }
 
@@ -387,6 +387,8 @@ impl Doc {
         // 正在跳过的标签（head/script/style/注音）和层数
         let mut skip: Option<(String, usize)> = None;
         let mut pre = 0usize;
+        // <hgroup> 里的段落（章节副标题等）也算标题
+        let mut hgroup = 0usize;
         let flush = |doc: &mut Doc, cur: &mut String, heading: &mut bool| {
             let t = collapse(cur);
             if !t.is_empty() {
@@ -426,6 +428,7 @@ impl Doc {
                     match name.as_str() {
                         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => cur_heading = true,
                         "pre" if !self_closing => pre += 1,
+                        "hgroup" if !self_closing => hgroup += 1,
                         "td" | "th" => {
                             cur.push(' ');
                             doc.raw.push(' ');
@@ -447,8 +450,14 @@ impl Doc {
                         flush(&mut doc, &mut cur, &mut cur_heading);
                         line_break(&mut doc.raw);
                     }
+                    if name == "hgroup" {
+                        hgroup = hgroup.saturating_sub(1);
+                    }
                 }
                 Tok::Text(s) => {
+                    if hgroup > 0 {
+                        cur_heading = true;
+                    }
                     doc.raw.push_str(&s);
                     if pre > 0 && s.contains('\n') {
                         // 代码、诗：每行一段
@@ -911,6 +920,8 @@ mod tests {
         );
         assert_eq!(d.paras, ["第一回", "灵根育孕源流出。", "心性修持", "大道生。", "［插图：石猴］", "line 1", "line 2", "甲 乙"]);
         assert!(d.heading[0]);
+        let h = Doc::parse("<body><hgroup><h2>I</h2><p>Down the Rabbit-Hole</p></hgroup><p>Alice was tired.</p></body>");
+        assert_eq!(h.heading, [true, true, false]);
         assert!(!d.heading[1]);
         assert_eq!(d.ids["c1"], 0);
         assert_eq!(d.ids["p2"], 2);

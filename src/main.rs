@@ -8,6 +8,7 @@ mod clean;
 mod fonts;
 mod notes;
 mod state;
+mod translate;
 mod epub;
 mod pdf;
 mod tts;

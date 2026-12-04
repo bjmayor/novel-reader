@@ -8,6 +8,10 @@ Rust + egui/eframe 0.37 写的桌面应用，支持 macOS / Windows / Linux。
 
 到 [Releases](https://github.com/bjmayor/novel-reader/releases) 下载对应系统的安装包。macOS 版已签名并经苹果公证，可以直接打开；Windows / Linux 第一次打开的方法见发布页说明。
 
+Mac 上也可以用 Homebrew 装：`brew install --cask bjmayor/tap/novel-reader`。主页：<https://apps.dailygearpicks.com/novelreader/>
+
+（发新版后记得更新 [bjmayor/homebrew-tap](https://github.com/bjmayor/homebrew-tap) 里 `Casks/novel-reader.rb` 的版本号和 sha256。）
+
 ## 功能
 
 - **秒开大文件**：实测 13MB、1750 章的 TXT 打开约 0.1 秒，全书搜索约 3 毫秒

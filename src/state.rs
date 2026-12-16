@@ -59,6 +59,75 @@ impl Theme {
     }
 }
 
+/// 朗读读什么。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum AloudMode {
+    /// 书里写的是什么就读什么
+    #[default]
+    Original,
+    /// 只读英文：英文段落读原文，中文段落读它的英文译文
+    English,
+    /// 每段先读中文、再读英文（外文段落先读中文译文、再读原文）
+    ZhEn,
+    /// 每段先读英文、再读中文
+    EnZh,
+}
+
+impl AloudMode {
+    pub const ALL: [AloudMode; 4] = [AloudMode::Original, AloudMode::English, AloudMode::ZhEn, AloudMode::EnZh];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AloudMode::Original => "只读原文",
+            AloudMode::English => "只读英文",
+            AloudMode::ZhEn => "先中文后英文",
+            AloudMode::EnZh => "先英文后中文",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            AloudMode::Original => "书里写的是什么就读什么",
+            AloudMode::English => "练听力：英文段落读原文，中文段落读它的英文译文",
+            AloudMode::ZhEn => "每段先读中文、再读它的英文（外文段落先读中文译文、再读原文）",
+            AloudMode::EnZh => "每段先读英文、再读它的中文（外文段落先读原文、再读中文译文）",
+        }
+    }
+
+    /// 读的是译文：要先把本章翻好，打开双语对照才看得到读到哪了。
+    pub fn needs_translation(self) -> bool {
+        self != AloudMode::Original
+    }
+
+    /// 每段中英文都读。
+    pub fn is_pair(self) -> bool {
+        matches!(self, AloudMode::ZhEn | AloudMode::EnZh)
+    }
+}
+
+/// 老版本这个设置是个“只读英文”开关（true / false），新版本是上面几种。
+/// 不认识的值（比如以后版本新加的）按“只读原文”处理，免得整个存档读不出来。
+impl<'de> Deserialize<'de> for AloudMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Legacy(bool),
+            Name(String),
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::Legacy(true) => AloudMode::English,
+            Raw::Legacy(false) => AloudMode::Original,
+            Raw::Name(n) => match n.as_str() {
+                "English" => AloudMode::English,
+                "ZhEn" => AloudMode::ZhEn,
+                "EnZh" => AloudMode::EnZh,
+                _ => AloudMode::Original,
+            },
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -86,8 +155,9 @@ pub struct Settings {
     pub pdf_invert: bool,
     /// 双语对照（每段下面显示译文）
     pub bilingual: bool,
-    /// 朗读只读英文（英文原文 + 中文段落的英文译文），练听力用
-    pub aloud_english: bool,
+    /// 朗读读什么（原文 / 只读英文 / 中英文都读）。老版本叫 `aloud_english`，是个开关
+    #[serde(alias = "aloud_english")]
+    pub aloud_mode: AloudMode,
 }
 
 impl Default for Settings {
@@ -107,7 +177,7 @@ impl Default for Settings {
             pdf_zoom: 1.0,
             pdf_invert: true,
             bilingual: false,
-            aloud_english: false,
+            aloud_mode: AloudMode::Original,
         }
     }
 }
@@ -293,5 +363,23 @@ mod tests {
         let old = r#"{"books":[{"path":"/x.txt","title":"x","chapter":0,"chapter_title":"","scroll":0,"progress":0,"last_read":0}]}"#;
         let s: Saved = serde_json::from_str(old).unwrap();
         assert!(s.books[0].id.is_empty());
+    }
+
+    #[test]
+    fn aloud_mode_reads_old_saves() {
+        let load = |json: &str| serde_json::from_str::<Saved>(json).unwrap().settings.aloud_mode;
+        // 老版本只有“只读英文”开关
+        assert_eq!(load(r#"{"settings":{"aloud_english":true}}"#), AloudMode::English);
+        assert_eq!(load(r#"{"settings":{"aloud_english":false}}"#), AloudMode::Original);
+        // 没有这个设置、或是将来版本写的陌生值：按原文读，不能把整个书架读坏
+        assert_eq!(load(r#"{"settings":{}}"#), AloudMode::Original);
+        assert_eq!(load(r#"{"settings":{"aloud_mode":"SomethingNew"}}"#), AloudMode::Original);
+        // 新值来回存取
+        for m in AloudMode::ALL {
+            let mut s = Saved::default();
+            s.settings.aloud_mode = m;
+            let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(back.settings.aloud_mode, m);
+        }
     }
 }

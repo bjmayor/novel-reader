@@ -19,7 +19,7 @@ use crate::pdf::{self, OpenError};
 use crate::clean::ZhConvert;
 use crate::fonts::{self, FontOption, READER_FAMILY};
 use crate::notes::{self, Anchor, HlColor, TextPos};
-use crate::state::{self, Saved, Settings, Theme};
+use crate::state::{self, AloudMode, Saved, Settings, Theme};
 use crate::tts::engine::{Cmd, Event, Narrator};
 use crate::tts::providers::Voice;
 use crate::tts::{self, Source, TtsConfig, TtsError};
@@ -96,15 +96,15 @@ struct Aloud {
     cur: usize,
     status: AloudStatus,
     notice: Option<String>,
-    /// 只读英文
-    english: bool,
+    /// 读什么（原文 / 只读英文 / 中英文都读）
+    mode: AloudMode,
     /// 从哪里开始读（等翻译时记下来，翻好了从这里开始）
     from: Option<TextPos>,
 }
 
 #[derive(PartialEq)]
 enum AloudStatus {
-    /// 只读英文：先等本章的英文译文（已翻好, 总共）
+    /// 读译文时：先等本章的译文翻好（已翻好, 总共）
     Translating(usize, usize),
     Waiting,
     Playing,
@@ -521,23 +521,24 @@ impl ReaderApp {
     /// 从某章某处开始读；`from` 为 None 时从章节标题读起。
     fn start_aloud(&mut self, ctx: &egui::Context, chapter: usize, from: Option<TextPos>) {
         let Some(book) = &self.book else { return };
-        let english = self.saved.settings.aloud_english && !book.pdf;
+        let mode = if book.pdf { AloudMode::Original } else { self.saved.settings.aloud_mode };
+        let english = mode.needs_translation();
         // PDF 不读“第 N 页”；没有文字的页（插图、扫描页）跳过。只读英文时没有英文的章也跳过
         let (mut chapter, mut from) = (chapter, from);
         let sentences = loop {
             let Some(ch) = book.chapters.get(chapter) else { break Vec::new() };
             let s = if english {
-                match self.english_sentences(chapter, from.map_or(0, |p| p.para)) {
+                match self.aloud_sentences(mode, chapter, from.map_or(0, |p| p.para)) {
                     Ok(s) => s,
                     Err((done, total)) => {
-                        // 中文段落还没有英文译文：先翻译，翻好了再从头调用这里（见 poll_aloud）
+                        // 段落还没有译文：先翻译，翻好了再从头调用这里（见 poll_aloud）
                         if let Some(n) = &self.narrator {
                             n.send(Cmd::Stop);
                         }
                         let id = self.next_aloud_id;
                         self.next_aloud_id += 1;
                         let status = AloudStatus::Translating(done, total);
-                        self.aloud = Some(Aloud { id, chapter, sentences: Vec::new(), cur: 0, status, notice: None, english, from });
+                        self.aloud = Some(Aloud { id, chapter, sentences: Vec::new(), cur: 0, status, notice: None, mode, from });
                         self.aloud_follow = true;
                         // 读的是译文，打开双语对照才看得到读到哪了
                         self.saved.settings.bilingual = true;
@@ -558,7 +559,7 @@ impl ReaderApp {
         if sentences.is_empty() {
             if self.pdf.as_ref().is_some_and(|v| !v.info.has_text) {
                 self.error = Some("这个 PDF 是扫描的图片，里面没有文字，所以不能朗读。".into());
-            } else if english {
+            } else if mode == AloudMode::English {
                 self.error = Some("从这里往后没有可以读的英文（翻译失败的段落会跳过）。".into());
             }
             self.aloud = None;
@@ -569,12 +570,7 @@ impl ReaderApp {
         if sentences.iter().any(|s| s.trans) {
             self.saved.settings.bilingual = true;
         }
-        let start = from.map_or(0, |p| {
-            sentences
-                .iter()
-                .position(|s| s.para != tts::TITLE && (s.para > p.para || (s.para == p.para && (s.trans || s.end > p.ch))))
-                .unwrap_or(0)
-        });
+        let start = from.map_or(0, |p| bilingual::start_index(&sentences, p.para, p.ch));
         let id = self.next_aloud_id;
         self.next_aloud_id += 1;
         self.trial_id = None;
@@ -582,7 +578,7 @@ impl ReaderApp {
         self.tts_sent = cfg.clone();
         let texts = sentences.iter().map(|s| if pdf { pdf::tidy(&s.text) } else { s.text.clone() }).collect();
         self.narrator(ctx).send(Cmd::Load { id, texts, start, cfg });
-        self.aloud = Some(Aloud { id, chapter, sentences, cur: start, status: AloudStatus::Waiting, notice: None, english, from: None });
+        self.aloud = Some(Aloud { id, chapter, sentences, cur: start, status: AloudStatus::Waiting, notice: None, mode, from: None });
         self.aloud_follow = true;
     }
 
@@ -706,12 +702,12 @@ impl ReaderApp {
             }
         }
 
-        // 只读英文：等的译文翻好了就开始读；翻译出错就停下来提示
+        // 读译文：等的译文翻好了就开始读；翻译出错就停下来提示
         if let Some(a) = &self.aloud
             && let AloudStatus::Translating(..) = a.status
         {
-            let (chapter, from) = (a.chapter, a.from);
-            match self.english_sentences(chapter, from.map_or(0, |p| p.para)) {
+            let (chapter, from, mode) = (a.chapter, a.from, a.mode);
+            match self.aloud_sentences(mode, chapter, from.map_or(0, |p| p.para)) {
                 Ok(_) => self.start_aloud(ctx, chapter, from),
                 Err(progress) => {
                     let err = self.bi.error.as_ref().map(|e| match e {
@@ -727,10 +723,10 @@ impl ReaderApp {
                 }
             }
         }
-        // 切换了“只读英文”：从正在读的地方按新方式重新开始
-        let english = self.saved.settings.aloud_english && !self.is_pdf();
+        // 换了“朗读内容”：从正在读的地方按新方式重新开始
+        let mode = if self.is_pdf() { AloudMode::Original } else { self.saved.settings.aloud_mode };
         if let Some(a) = &self.aloud
-            && a.english != english
+            && a.mode != mode
         {
             let from = match a.sentences.get(a.cur) {
                 Some(s) if s.para != tts::TITLE => Some(TextPos { para: s.para, ch: if s.trans { 0 } else { s.start } }),
@@ -1347,7 +1343,10 @@ impl ReaderApp {
         let Some(a) = &self.aloud else { return };
         let (cur, total, chapter) = (a.cur, a.sentences.len(), a.chapter);
         let status = match &a.status {
-            AloudStatus::Translating(d, t) => Some(format!("正在把{}翻成英文… {d}/{t}", if self.pdf.is_some() { "本页" } else { "本章" })),
+            AloudStatus::Translating(d, t) => {
+                let what = if a.mode.is_pair() { "翻译" } else { "翻成英文" };
+                Some(format!("正在把{}{what}… {d}/{t}", if self.pdf.is_some() { "本页" } else { "本章" }))
+            }
             AloudStatus::Waiting => None,
             AloudStatus::Playing => Some(String::new()),
             AloudStatus::Paused => Some("已暂停".to_string()),
@@ -1366,8 +1365,7 @@ impl ReaderApp {
         let chapter_title = self.book.as_ref().and_then(|b| b.chapters.get(chapter)).map(|c| c.title.clone()).unwrap_or_default();
         let src = self.tts_cfg.source;
         let filled = self.tts_cfg.get(src).filled(src);
-        let voice = if a.english { filled.voice_en } else { filled.voice };
-        let voice_name = self
+        let voices: Vec<_> = self
             .voice_list
             .as_ref()
             .filter(|(s, _)| *s == src)
@@ -1375,11 +1373,20 @@ impl ReaderApp {
             .unwrap_or_else(|| tts::providers::builtin_voices(src, self.tts_cfg.get(src)))
             .into_iter()
             .chain(tts::providers::builtin_voices_en(src))
-            .find(|v| v.id == voice)
-            .map_or(voice, |v| v.name);
-        let mut english = self.saved.settings.aloud_english;
+            .collect();
+        let name_of = |id: &str| match voices.iter().find(|v| v.id == id) {
+            Some(v) => v.name.clone(),
+            None if id.is_empty() => "系统默认".to_string(),
+            None => id.to_string(),
+        };
+        // 中英文都读时两个声音都列出来
+        let voice_name = match a.mode {
+            AloudMode::Original => name_of(&filled.voice),
+            AloudMode::English => name_of(&filled.voice_en),
+            AloudMode::ZhEn | AloudMode::EnZh => format!("{} + {}", name_of(&filled.voice), name_of(&filled.voice_en)),
+        };
+        let mut mode = self.saved.settings.aloud_mode;
         let can_english = self.pdf.is_none();
-        let voice_name = if voice_name.is_empty() { "系统默认".to_string() } else { voice_name };
 
         #[derive(Clone, Copy)]
         enum Act {
@@ -1442,8 +1449,16 @@ impl ReaderApp {
                 });
                 ui.separator();
                 if can_english {
-                    ui.toggle_value(&mut english, "只读英文")
-                        .on_hover_text("练听力：英文段落读原文，中文段落读它的英文译文（用双语对照的翻译），用英文音色读");
+                    egui::ComboBox::from_id_salt("aloud-mode")
+                        .selected_text(mode.label())
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            for m in AloudMode::ALL {
+                                ui.selectable_value(&mut mode, m, m.label()).on_hover_text(m.hint());
+                            }
+                        })
+                        .response
+                        .on_hover_text("朗读内容：读原文、只读英文，或者每段中文英文都读（用双语对照的翻译）");
                     ui.separator();
                 }
                 match &status {
@@ -1490,7 +1505,7 @@ impl ReaderApp {
         if speed != self.tts_cfg.speed() {
             self.tts_cfg.speed = speed;
         }
-        self.saved.settings.aloud_english = english;
+        self.saved.settings.aloud_mode = mode;
         self.sleep = sleep;
         match act {
             Some(Act::Prev) => self.seek_aloud(&ctx, -1),
@@ -2717,7 +2732,7 @@ impl ReaderApp {
         let mut fetch = false;
         let mut trial: Option<&str> = None;
         let src_before = self.tts_cfg.source;
-        let english = &mut self.saved.settings.aloud_english;
+        let mode = &mut self.saved.settings.aloud_mode;
         let cfg = &mut self.tts_cfg;
         egui::Grid::new("tts-grid").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
             ui.label("声音来源");
@@ -2840,7 +2855,7 @@ impl ReaderApp {
                     }
                 });
                 ui.add(egui::TextEdit::singleline(&mut c.voice_en).hint_text("或者直接填音色 ID").desired_width(170.0));
-                ui.label(RichText::new("读英文句子时用（英文书、“只读英文”）").weak());
+                ui.label(RichText::new("读英文句子时用（英文书、只读英文、中英文都读）").weak());
             });
             ui.end_row();
 
@@ -2859,8 +2874,10 @@ impl ReaderApp {
 
             ui.label("朗读内容");
             ui.vertical(|ui| {
-                ui.checkbox(english, "只读英文（练听力）");
-                ui.label(RichText::new("英文段落读原文，中文段落读它的英文译文（用双语对照的翻译）").weak());
+                for m in AloudMode::ALL {
+                    ui.radio_value(mode, m, m.label());
+                }
+                ui.label(RichText::new(format!("{}（译文用双语对照的翻译）", mode.hint())).weak());
             });
             ui.end_row();
 

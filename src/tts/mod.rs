@@ -1,6 +1,7 @@
 //! 语音朗读：配置、断句、错误类型。合成见 `providers`，播放见 `engine`。
 
 pub mod engine;
+pub mod local;
 pub mod providers;
 
 use std::path::PathBuf;
@@ -130,6 +131,8 @@ pub fn split(title: &str, paras: &[&str]) -> Vec<Sentence> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Source {
     System,
+    /// 本地 AI 声音（Pokka Mini），见 `local`
+    Local,
     #[default]
     Edge,
     OpenAi,
@@ -139,11 +142,12 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 6] = [Source::System, Source::Edge, Source::OpenAi, Source::Azure, Source::MiniMax, Source::Volc];
+    pub const ALL: [Source; 7] = [Source::System, Source::Local, Source::Edge, Source::OpenAi, Source::Azure, Source::MiniMax, Source::Volc];
 
     pub fn label(self) -> &'static str {
         match self {
             Source::System => "系统声音（免费，不用联网）",
+            Source::Local => "本地 AI 声音（免费，不用联网）",
             Source::Edge => "Edge 在线声音（免费）",
             Source::OpenAi => "OpenAI 兼容接口（硅基流动等）",
             Source::Azure => "Azure 语音",
@@ -155,6 +159,7 @@ impl Source {
     pub fn short(self) -> &'static str {
         match self {
             Source::System => "系统声音",
+            Source::Local => "本地 AI 声音",
             Source::Edge => "Edge",
             Source::OpenAi => "OpenAI 兼容",
             Source::Azure => "Azure",
@@ -179,6 +184,7 @@ impl Source {
                 }),
                 ..Default::default()
             },
+            Source::Local => SourceCfg { voice: s("zh"), voice_en: s("en-us-f"), ..Default::default() },
             Source::Edge => SourceCfg { voice: s("zh-CN-XiaoxiaoNeural"), voice_en: s("en-US-AvaNeural"), ..Default::default() },
             Source::OpenAi => SourceCfg {
                 base: s("https://api.siliconflow.cn/v1"),
@@ -247,6 +253,7 @@ pub struct TtsConfig {
     /// 在线声音出错时改用系统声音
     pub fallback: bool,
     pub system: SourceCfg,
+    pub local: SourceCfg,
     pub edge: SourceCfg,
     pub openai: SourceCfg,
     pub azure: SourceCfg,
@@ -261,6 +268,7 @@ impl Default for TtsConfig {
             speed: 1.0,
             fallback: true,
             system: SourceCfg::default(),
+            local: SourceCfg::default(),
             edge: SourceCfg::default(),
             openai: SourceCfg::default(),
             azure: SourceCfg::default(),
@@ -274,6 +282,7 @@ impl TtsConfig {
     pub fn get(&self, s: Source) -> &SourceCfg {
         match s {
             Source::System => &self.system,
+            Source::Local => &self.local,
             Source::Edge => &self.edge,
             Source::OpenAi => &self.openai,
             Source::Azure => &self.azure,
@@ -285,6 +294,7 @@ impl TtsConfig {
     pub fn get_mut(&mut self, s: Source) -> &mut SourceCfg {
         match s {
             Source::System => &mut self.system,
+            Source::Local => &mut self.local,
             Source::Edge => &mut self.edge,
             Source::OpenAi => &mut self.openai,
             Source::Azure => &mut self.azure,
@@ -329,6 +339,8 @@ pub enum TtsError {
     Quota,
     Voice(String),
     Missing(&'static str),
+    /// 本地 AI 声音的模型还没下载
+    NoModel,
     Bad(String),
     Other(String),
 }
@@ -349,6 +361,7 @@ impl std::fmt::Display for TtsError {
             TtsError::Quota => write!(f, "余额不足或超出额度"),
             TtsError::Voice(e) => write!(f, "这个音色用不了（{e}）"),
             TtsError::Missing(what) => write!(f, "还没有填写 {what}"),
+            TtsError::NoModel => write!(f, "还没有下载模型（在「声音…」里点“下载模型”）"),
             TtsError::Bad(e) => write!(f, "请求被拒绝（{e}）"),
             TtsError::Other(e) => write!(f, "{e}"),
         }

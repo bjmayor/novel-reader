@@ -24,6 +24,7 @@ Mac 上也可以用 Homebrew 装：`brew install --cask bjmayor/tap/novel-reader
 - **划线与笔记**：拖动鼠标选中文字，四种颜色划线、写笔记、复制；笔记面板按章节列出，点击跳回原文，可导出 Markdown。改繁简、净化设置后划线不会丢
 - **语音朗读**：点「🔊 朗读」从屏幕顶上读起，或选中文字后「从这里朗读」。正在读的句子会标出来、页面自动跟着翻，读完一章接着读下一章；可暂停、上一句/下一句、调语速、定时关闭（15–90 分钟或读完本章）。声音可选：
   - 系统声音（免费、不用联网；macOS 用自带的婷婷/美佳等，Windows 用系统语音，Linux 需装 espeak-ng）
+  - 本地 AI 声音（免费、不用联网；Pokka Mini 模型在本机合成，比系统声音自然。第一次用时在「声音…」里点「下载模型」，约 143 MB，只要一次；中文一个女声，英文 11 个音色）
   - Edge 在线声音（免费、需联网；晓晓、云希等）
   - AI 声音（自己填 Key，按字数向服务商付费）：OpenAI 兼容接口（默认硅基流动 CosyVoice2）、Azure 语音、MiniMax、豆包（火山引擎 V3）
   - 在线声音出错（断网、Key 不对、余额不足）时自动改用系统声音接着读，也可以关掉
@@ -46,7 +47,7 @@ Mac 上也可以用 Homebrew 装：`brew install --cask bjmayor/tap/novel-reader
 - 正文字体：黑体、宋体、楷体、仿宋（从系统里找），或指定字体文件
 - 快捷键：空格/PageDown 翻页（章末自动进入下一章；朗读时空格是暂停/继续）、←/→ 换章（PDF 换页）、⌘F 搜索、⌘O 打开、⌘+/- 字号（PDF 缩放）、F11 全屏
 
-存档位置（笔记在同目录的 `notes/` 里，朗读设置和 Key 在同目录的 `tts.json`、翻译设置在 `translate.json`，只有自己能读；`translations/` 是双语译文、`pdf-text/` 是 PDF 文字缓存，都可以随时删）：macOS `~/Library/Application Support/novel-reader/library.json`，
+存档位置（笔记在同目录的 `notes/` 里，朗读设置和 Key 在同目录的 `tts.json`、翻译设置在 `translate.json`，只有自己能读；`translations/` 是双语译文、`pdf-text/` 是 PDF 文字缓存、`models/` 是本地 AI 声音的模型，都可以随时删）：macOS `~/Library/Application Support/novel-reader/library.json`，
 Windows `%APPDATA%\novel-reader\data\library.json`，Linux `~/.local/share/novel-reader/library.json`。
 
 ## 从源码运行
@@ -75,6 +76,7 @@ python3 assets/make_icon.py      # 重新生成图标（需要 Pillow）
 
 - 打开时在后台线程一次性完成：解码 → 繁简转换 → 分章 → 逐章净化与断行修复，生成“处理后的正文”。
   目录、搜索、进度都基于它，章节只存字节区间；界面只排版当前章，所以书再大翻页也不卡
+- 本地 AI 声音：用 [Pokka](https://github.com/bgub/pokka) 的纯 Rust 推理库 `pokka-core`（Apache 2.0，git 依赖锁定提交），模型按需下载到数据目录的 `models/`，不打进安装包。很短的句子（“好。”）模型会停不下来，4 个字以内的限制长度并在静音处截断；模型没有语速参数，语速用不变调的变速（WSOLA）实现。开发时可以用 `NOVEL_READER_POKKA=<模型目录>` 指定模型
 - 中文界面字体靠 eframe 0.37 自带的 `system_fonts`（fontique）系统字体回退，不打包任何字体
 - 存档先写临时文件再改名，强制退出也不会丢进度或损坏存档
 - PDF：用 [PDFium](https://pdfium.googlesource.com/pdfium/)（[pdfium-render](https://github.com/ajrcarey/pdfium-render) + [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 预编译库，运行时加载）。每页当成一“章”、整页文字当成一“段”装进和 TXT 一样的结构，所以目录、搜索、划线、朗读都复用同一套逻辑；页文字和 PDFium 的字符序号一一对应，划线直接按字符框画。页面图片在后台线程按需渲染，只保留屏幕附近几页

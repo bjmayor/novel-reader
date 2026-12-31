@@ -1,0 +1,3 @@
+# pokka-core 是 git 依赖。本机 git 配了把 https 换成 ssh 时，cargo 自带的 git 认证不了，改用命令行 git 拉
+[net]
+git-fetch-with-cli = true

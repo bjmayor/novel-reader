@@ -1,6 +1,6 @@
 [package]
 name = "novel-reader"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 description = "本地 TXT / EPUB / PDF 阅读器"
 license = "MIT"
@@ -23,10 +23,17 @@ ureq = "3"
 base64 = "0.22"
 # msedge-tts 同时带进了 ring 和 aws-lc-rs，启动时要指定一个
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# 本地 AI 声音（Pokka Mini）：纯 Rust 的 CPU 推理，没发布到 crates.io，锁定提交；模型另外下载
+pokka-core = { git = "https://github.com/bgub/pokka", rev = "2a3e42b859165804536a8299b20c634f89fbf79a" }
+sha2 = "0.10"
 pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfium_latest", "thread_safe"] }
 # EPUB 解压；读“图书”App 的书库清单（Books.plist）
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 plist = "1"
+
+# 调试构建也给推理库开优化，否则合成一句要几十秒
+[profile.dev.package.pokka-core]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

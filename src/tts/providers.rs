@@ -38,6 +38,19 @@ pub fn builtin_voices_en(src: Source) -> Vec<Voice> {
             v("en-GB-RyanNeural", "Ryan（男，英国）"),
             v("en-AU-NatashaNeural", "Natasha（女，澳大利亚）"),
         ],
+        Source::Local => vec![
+            v("en-us-f", "美国女声"),
+            v("en-us-f2", "美国女声 2"),
+            v("en-us-m", "美国男声"),
+            v("en-us-m2", "美国男声 2"),
+            v("en-gb-f", "英国女声"),
+            v("en-gb-m", "英国男声"),
+            v("en-gb-m2", "英国男声 2"),
+            v("en-gb-m3", "英国男声 3"),
+            v("en-au-m", "澳大利亚男声"),
+            v("en-intl-f", "国际口音女声"),
+            v("en-intl-m", "国际口音男声"),
+        ],
         _ => Vec::new(),
     }
 }
@@ -46,6 +59,8 @@ pub fn builtin_voices_en(src: Source) -> Vec<Voice> {
 pub fn builtin_voices(src: Source, c: &SourceCfg) -> Vec<Voice> {
     match src {
         Source::System => Vec::new(),
+        // 模型里中文只有这一个
+        Source::Local => vec![v("zh", "中文女声")],
         Source::Edge | Source::Azure => vec![
             v("zh-CN-XiaoxiaoNeural", "晓晓（女，温暖）"),
             v("zh-CN-XiaoyiNeural", "晓伊（女，活泼）"),
@@ -121,6 +136,8 @@ pub fn builtin_voices(src: Source, c: &SourceCfg) -> Vec<Voice> {
 pub struct Synth {
     agent: ureq::Agent,
     edge: Option<msedge_tts::tts::client::MSEdgeTTSClient<TcpStream>>,
+    /// 本地 AI 声音的模型，第一次用到时加载
+    local: Option<super::local::Local>,
 }
 
 impl Default for Synth {
@@ -133,7 +150,7 @@ impl Synth {
     pub fn new() -> Self {
         // 依赖里同时有两套 TLS 加密实现，rustls 要求先指定用哪套
         let _ = rustls::crypto::ring::default_provider().install_default();
-        Self { agent: agent(), edge: None }
+        Self { agent: agent(), edge: None, local: None }
     }
 
     pub fn synthesize(&mut self, cfg: &TtsConfig, src: Source, text: &str) -> Result<Vec<u8>, TtsError> {
@@ -145,6 +162,7 @@ impl Synth {
         let speed = cfg.speed();
         match src {
             Source::System => system::synthesize(&c.voice, text, speed),
+            Source::Local => self.local(&c.voice, text, speed),
             Source::Edge => self.edge(&c.voice, text, speed),
             Source::OpenAi => {
                 need(&c.key, "API Key")?;
@@ -185,6 +203,19 @@ impl Synth {
                 }
             }
         }
+    }
+
+    fn local(&mut self, voice: &str, text: &str, speed: f32) -> Result<Vec<u8>, TtsError> {
+        let dir = super::local::model_dir().ok_or(TtsError::NoModel)?;
+        // 模型删了、换了目录：丢掉旧的重新加载
+        if self.local.as_ref().is_some_and(|l| l.dir() != dir || !super::local::installed()) {
+            self.local = None;
+        }
+        let model = match &mut self.local {
+            Some(m) => m,
+            slot => slot.insert(super::local::Local::load(&dir)?),
+        };
+        model.synthesize(voice, text, speed)
     }
 
     fn edge(&mut self, voice: &str, text: &str, speed: f32) -> Result<Vec<u8>, TtsError> {

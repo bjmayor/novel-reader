@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,26 @@ struct NoteEdit {
 
 type VoicesResult = (Source, Result<Vec<Voice>, TtsError>);
 
+/// 正在下载本地 AI 声音的模型。
+struct ModelDownload {
+    rx: Receiver<ModelEvent>,
+    cancel: Arc<AtomicBool>,
+    done: u64,
+    total: u64,
+}
+
+enum ModelEvent {
+    Progress(u64, u64),
+    /// `Ok(false)` 是取消了
+    Done(Result<bool, String>),
+}
+
+enum ModelAct {
+    Download,
+    Cancel,
+    Remove,
+}
+
 /// 本帧排好版的段落：屏幕位置 + 排版结果。
 type Laid = Vec<(Rect, Arc<Galley>)>;
 
@@ -242,6 +263,8 @@ pub struct ReaderApp {
     voice_list: Option<(Source, Vec<Voice>)>,
     voices_rx: Option<Receiver<VoicesResult>>,
     voices_msg: Option<String>,
+    model_dl: Option<ModelDownload>,
+    model_msg: Option<String>,
     trial_id: Option<u64>,
     trial_msg: Option<String>,
     show_tts_settings: bool,
@@ -335,6 +358,8 @@ impl ReaderApp {
             voice_list: None,
             voices_rx: None,
             voices_msg: None,
+            model_dl: None,
+            model_msg: None,
             trial_id: None,
             trial_msg: None,
             show_tts_settings: false,
@@ -785,6 +810,55 @@ impl ReaderApp {
                 }
                 Err(TryRecvError::Disconnected) => self.voices_rx = None,
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(dl) = &mut self.model_dl {
+            let mut finished = None;
+            loop {
+                match dl.rx.try_recv() {
+                    Ok(ModelEvent::Progress(done, total)) => (dl.done, dl.total) = (done, total),
+                    Ok(ModelEvent::Done(r)) => finished = Some(r),
+                    Err(TryRecvError::Disconnected) if finished.is_none() => finished = Some(Err("下载意外中断了".into())),
+                    Err(_) => break,
+                }
+            }
+            if let Some(r) = finished {
+                self.model_dl = None;
+                self.model_msg = match r {
+                    Ok(true) => Some("下载好了。正在朗读的话，停一下再点朗读就会用它".into()),
+                    Ok(false) => None,
+                    Err(e) => Some(format!("下载失败：{e}")),
+                };
+            }
+        }
+    }
+
+    fn model_action(&mut self, ctx: &egui::Context, act: ModelAct) {
+        match act {
+            ModelAct::Download if self.model_dl.is_none() => {
+                let (tx, rx) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (stop, ctx) = (cancel.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let r = tts::local::download(&stop, &mut |done, total| {
+                        let _ = tx.send(ModelEvent::Progress(done, total));
+                        ctx.request_repaint();
+                    });
+                    let _ = tx.send(ModelEvent::Done(r));
+                    ctx.request_repaint();
+                });
+                self.model_dl = Some(ModelDownload { rx, cancel, done: 0, total: tts::local::MODEL_BYTES });
+                self.model_msg = None;
+            }
+            ModelAct::Download => {}
+            ModelAct::Cancel => {
+                if let Some(dl) = &self.model_dl {
+                    dl.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            ModelAct::Remove => {
+                self.model_msg = tts::local::remove().err().map(|e| format!("删除失败：{e}"));
             }
         }
     }
@@ -2731,6 +2805,7 @@ impl ReaderApp {
     fn tts_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut fetch = false;
         let mut trial: Option<&str> = None;
+        let mut model_act = None;
         let src_before = self.tts_cfg.source;
         let mode = &mut self.saved.settings.aloud_mode;
         let cfg = &mut self.tts_cfg;
@@ -2778,6 +2853,32 @@ impl ReaderApp {
                             if ui.selectable_label(cur == id, label).clicked() {
                                 c.resource = id.into();
                             }
+                        }
+                    });
+                    ui.end_row();
+                }
+                Source::Local => {
+                    ui.label("模型");
+                    ui.vertical(|ui| {
+                        let mb = |b: u64| b as f64 / 1_048_576.0;
+                        if let Some(dl) = &self.model_dl {
+                            let frac = if dl.total > 0 { dl.done as f32 / dl.total as f32 } else { 0.0 };
+                            ui.add(egui::ProgressBar::new(frac).desired_width(240.0).text(format!("{:.0} / {:.0} MB", mb(dl.done), mb(dl.total))));
+                            if ui.button("取消").clicked() {
+                                model_act = Some(ModelAct::Cancel);
+                            }
+                        } else if tts::local::installed() {
+                            ui.horizontal(|ui| {
+                                ui.label("已下载");
+                                if ui.button("删除").on_hover_text("删掉下载的模型，腾出空间；以后要用再下载").clicked() {
+                                    model_act = Some(ModelAct::Remove);
+                                }
+                            });
+                        } else if ui.button(format!("下载模型（{:.0} MB）", mb(tts::local::MODEL_BYTES))).clicked() {
+                            model_act = Some(ModelAct::Download);
+                        }
+                        if let Some(m) = &self.model_msg {
+                            ui.label(RichText::new(m).color(ui.visuals().warn_fg_color));
                         }
                     });
                     ui.end_row();
@@ -2897,6 +2998,8 @@ impl ReaderApp {
         });
         let note = match self.tts_cfg.source {
             Source::System => "用电脑自带的朗读声音，不用联网。",
+            Source::Local if !tts::local::installed() => "在这台电脑上用 AI 模型合成，免费，不用联网。要先下载模型（只要一次）；没下载时会改用系统声音朗读。",
+            Source::Local => "在这台电脑上用 AI 模型（Pokka Mini）合成，免费，不用联网。中文只有一个女声。",
             s if s != Source::Edge && self.tts_cfg.get(s).key.trim().is_empty() => "还没填 Key：AI 声音要先到服务商那里开通并拿到 Key。没填时会改用系统声音朗读。",
             Source::Edge => "微软 Edge 浏览器的在线朗读，免费，需要联网；不是官方公开接口，偶尔可能用不了。",
             _ => "AI 声音按字数向服务商付费。Key 只保存在这台电脑上，只发给对应的服务商。",
@@ -2912,6 +3015,9 @@ impl ReaderApp {
         let have = self.voice_list.as_ref().is_some_and(|(s, _)| *s == src);
         if (fetch || (src == Source::System && !have && self.voices_msg.is_none())) && self.voices_rx.is_none() {
             self.fetch_voices(ctx, src);
+        }
+        if let Some(act) = model_act {
+            self.model_action(ctx, act);
         }
         if let Some(text) = trial {
             self.flush_tts_cfg();

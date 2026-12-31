@@ -17,9 +17,9 @@ use super::TtsError;
 pub const MODEL: &str = "pokka-mini-1.2.0";
 /// 模型压缩包。
 pub const MODEL_URL: &str = "https://github.com/bjmayor/novel-reader/releases/download/pokka-mini-1.2.0/pokka-mini-1.2.0.zip";
-pub const MODEL_SHA256: &str = "97d7593e658e011121da6f9e56e665c304c7e5b8f9d30945c3201888c5c85e49";
+pub const MODEL_SHA256: &str = "0bfde175b5de36935e482d3407cecd776c2591b609ccb2c9f13d9c4f1ed43b4b";
 /// 压缩包字节数（服务器没给长度时用来算进度）。
-pub const MODEL_BYTES: u64 = 150_330_517;
+pub const MODEL_BYTES: u64 = 150_330_231;
 
 /// 模型输出的采样率。
 const RATE: u32 = 24_000;

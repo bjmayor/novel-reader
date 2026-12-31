@@ -1,0 +1,63 @@
+name: Model
+
+# 把“本地 AI 声音”的模型（Pokka Mini）从 Hugging Face 打包，传到 pokka-mini-* 这个 Release 上。
+# 阅读器从那里下载（src/tts/local.rs 里的 MODEL_URL）。模型大，从本机传不上去，所以让 GitHub 来做。
+# 已经传过就跳过：压缩包的 SHA-256 写在代码里，不能重传一个不一样的。
+# 换模型版本时：改下面三个值和 local.rs 里的 MODEL / MODEL_URL，跑完把日志里的 SHA-256 和字节数写回 local.rs。
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/model.yml"]
+
+permissions:
+  contents: write
+
+env:
+  TAG: pokka-mini-1.2.0
+  HF_REPO: bgub/pokka
+  # 和 Cargo.toml 里锁定的 pokka-core 提交配套的模型版本
+  HF_REV: 1d01f1defb43f71f35869675f0dd00be3a366ed1
+  HF_DIR: pokka-mini-q8
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 已经传过了吗
+        id: have
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx "$TAG.zip"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG.zip 已经在 Release 上了，跳过" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: 下载模型
+        if: steps.have.outputs.skip != 'true'
+        run: |
+          mkdir bundle && cd bundle
+          curl -sfL "https://huggingface.co/api/models/$HF_REPO/tree/$HF_REV/$HF_DIR?recursive=true" \
+            | jq -r '.[] | select(.type == "file") | .path' > ../files.txt
+          while read -r p; do
+            rel="${p#"$HF_DIR"/}"
+            mkdir -p "$(dirname "$rel")"
+            curl -sfL --retry 3 -o "$rel" "https://huggingface.co/$HF_REPO/resolve/$HF_REV/$p"
+          done < ../files.txt
+          curl -sfL --retry 3 -o LICENSE "https://huggingface.co/$HF_REPO/resolve/$HF_REV/LICENSE"
+          test -s model.safetensors && test -s tokenizer-v5.json && test -s voices/presets/zh.safetensors
+      - name: 打包
+        if: steps.have.outputs.skip != 'true'
+        run: |
+          cd bundle
+          # 时间和顺序固定，同样的内容打出来的包一样
+          find . -exec touch -d '2026-01-01T00:00:00Z' {} +
+          find . -type f | LC_ALL=C sort | TZ=UTC zip -q -X -@ "../$TAG.zip"
+          cd ..
+          {
+            echo "SHA-256: \`$(sha256sum "$TAG.zip" | cut -d' ' -f1)\`"
+            echo "字节数: \`$(stat -c %s "$TAG.zip")\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 上传并发布
+        if: steps.have.outputs.skip != 'true'
+        run: |
+          gh release upload "$TAG" "$TAG.zip" --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
